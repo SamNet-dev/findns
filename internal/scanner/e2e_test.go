@@ -8,8 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -114,6 +116,9 @@ func fakeBin(t *testing.T, mode string) string {
 	}
 	// A path of its own, because the -mtu answer is cached per path.
 	link := filepath.Join(t.TempDir(), "client-"+mode)
+	if runtime.GOOS == "windows" {
+		link += ".exe"
+	}
 	if err := os.Symlink(exe, link); err != nil {
 		t.Skip("no symlinks here:", err)
 	}
@@ -199,6 +204,15 @@ func TestLostPort(t *testing.T) {
 	}
 }
 
+func running(pid int) bool {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false // only Windows finds out here
+	}
+	defer p.Release()
+	return runtime.GOOS == "windows" || p.Signal(syscall.Signal(0)) == nil
+}
+
 func TestCancelKillsClients(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("FAKE_PIDS", dir)
@@ -223,7 +237,7 @@ func TestCancelKillsClients(t *testing.T) {
 		t.Fatalf("%d clients started", len(files))
 	}
 	for _, f := range files {
-		if exec.Command("kill", "-0", f.Name()).Run() == nil {
+		if pid, _ := strconv.Atoi(f.Name()); running(pid) {
 			t.Errorf("client %s is still running", f.Name())
 		}
 	}

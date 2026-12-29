@@ -259,7 +259,7 @@ func TestMissingInputFile(t *testing.T) {
 	if u.m.screen != screenInput {
 		t.Fatalf("screen %d", u.m.screen)
 	}
-	u.wantView("Error:", "no such file")
+	u.wantView("Error:", "/no/such/file")
 }
 
 func TestFlagLine(t *testing.T) {
