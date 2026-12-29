@@ -24,13 +24,15 @@ findns scan --domain t.example.com             # همین! resolverها خودک
 
 <div dir="rtl">
 
-> **مهم:** قبل از اسکن با `--domain`، حتماً [بخش ۳.۶ (تنظیم دامنه تانل)](#-تنظیم-دامنه-تانل-مهم--قبل-از-اسکن-بخوانید) را بخوانید. بدون NS delegation، مرحله resolve/tunnel همیشه 0% خواهد بود.
+> **مهم:** قبل از اسکن با `--domain`، حتماً [بخش ۳.۶ (تنظیم دامنه تانل)](#tunnel-domain) را بخوانید. بدون NS delegation، مرحله resolve/tunnel همیشه 0% خواهد بود.
 
 **فهرست مطالب:**
 
-[1. findns چیست؟](#-findns-چیست-و-چه-کار-میکند) | [🖥️ TUI](#-حالت-تعاملی-tui---ساده‌ترین-روش-استفاده) | [2. نصب](#-نصب-و-راهاندازی) | [🪟 ویندوز](#اجرا-روی-ویندوز-) | [3. دریافت لیست](#-دریافت-لیست-resolverها-fetch) | [3.5 ریزالورهای ایرانی](#-دستور-local---resolverهای-ایرانی-داخلی) | [3.6 تنظیم دامنه تانل](#-تنظیم-دامنه-تانل-مهم--قبل-از-اسکن-بخوانید) | [4. اسکن کامل](#-اسکن-کامل-scan---دستور-اصلی) | [5. دستورات جداگانه](#-دستورات-جداگانه) | [6. Chain](#-پایپلاین-سفارشی-chain) | [7. عیب‌یابی](#-عیبیابی-مراحل-اسکن) | [فلگ‌ها](#%EF%B8%8F-فلگهای-عمومی) | [8. ورودی/خروجی](#-فرمت-ورودی-و-خروجی) | [9. سناریوها](#-سناریوهای-عملی) | [10. نکات](#-نکات-و-ترفندها)
+[1. findns چیست؟](#what-is-findns) | [🖥️ TUI](#tui) | [2. نصب](#install) | [🪟 ویندوز](#windows) | [3. دریافت لیست](#fetch) | [3.5 ریزالورهای ایرانی](#local) | [3.6 تنظیم دامنه تانل](#tunnel-domain) | [4. اسکن کامل](#scan) | [5. دستورات جداگانه](#commands) | [6. Chain](#chain) | [7. عیب‌یابی](#troubleshooting) | [فلگ‌ها](#flags) | [8. ورودی/خروجی](#io) | [9. سناریوها](#scenarios) | [10. نکات](#tips)
 
 ---
+
+<a id="what-is-findns"></a>
 
 ## 1. findns چیست و چه کار می‌کند؟
 
@@ -38,7 +40,7 @@ findns یک ابزار خط فرمان است که DNS resolverها را تست 
 
 ### DNS tunneling چیست؟
 
-وقتی اینترنت فیلتر یا محدود است، می‌توان از پروتکل DNS برای عبور ترافیک استفاده کرد. ابزارهایی مثل DNSTT و Slipstream این کار را انجام می‌دهند. اما برای کار کردن، به یک DNS resolver نیاز دارید که:
+وقتی اینترنت فیلتر یا محدود است، می‌توان از پروتکل DNS برای عبور ترافیک استفاده کرد. ابزارهایی مثل DNSTT، VayDNS و Slipstream این کار را انجام می‌دهند. این ابزارها به یک **سرور شخصی خارج از شبکه محدود** نیاز دارند؛ findns خودش تانل یا سرور نیست و فقط resolver مناسب را پیدا می‌کند. اما برای کار کردن، به یک DNS resolver نیاز دارید که:
 
 - قابل دسترس باشد (ping جواب بدهد)
 - واقعاً DNS resolve کند
@@ -55,7 +57,9 @@ findns همه این‌ها را به صورت خودکار تست می‌کند
 
 ### آیا به نصب dnstt یا slipstream نیاز دارم؟
 
-**خیر!** findns به تنهایی تمام تست‌های DNS را انجام می‌دهد. فقط اگر بخواهید تست واقعی تانل (e2e) انجام دهید، به dnstt-client یا slipstream-client نیاز دارید. بدون آن‌ها هم اسکنر کامل کار می‌کند.
+**خیر!** findns به تنهایی تمام تست‌های DNS را انجام می‌دهد. فقط اگر بخواهید تست واقعی تانل (e2e) انجام دهید، به dnstt-client، vaydns-client یا slipstream-client نیاز دارید. بدون آن‌ها هم اسکنر کامل کار می‌کند.
+
+<a id="dnstt-client"></a>
 
 ### dnstt-client چیست و چطور نصبش کنم؟
 
@@ -106,6 +110,10 @@ sudo mv dnstt-client-linux /usr/local/bin/
 
 <div dir="rtl">
 
+فایل‌های دیگر در همان صفحه: `dnstt-client-linux-arm64`، `dnstt-client-linux-armv7`، `dnstt-client-darwin-amd64` و `dnstt-client-darwin-arm64`.
+
+> **چرا این نسخه؟** این فایل‌ها همان dnstt اصلی به اضافه فلگ `-mtu` هستند. گزینه `--query-size` در findns به این فلگ نیاز دارد. با نسخه اصلی هم تست انجام می‌شود، ولی بدون محدود کردن سایز کوئری.
+
 #### روش 2: نصب با Go (اگر Go نصب دارید)
 
 </div>
@@ -126,23 +134,29 @@ go install www.bamsoftware.com/git/dnstt.git/dnstt-client@latest
 
 `slipstream-client` کلاینت پروژه [Slipstream](https://github.com/Mygod/slipstream-rust) است. مشابه DNSTT ولی با پروتکل متفاوت.
 
-**دانلود:** از [صفحه Release پروژه findns](https://github.com/SamNet-dev/findns/releases/latest) فایل `slipstream-client-linux-amd64` را دانلود کنید.
+**دانلود:** از [صفحه Release پروژه findns](https://github.com/SamNet-dev/findns/releases/latest) فایل `slipstream-client-linux-amd64` (لینوکس x64) را دانلود کنید. نسخه‌های ویندوز، macOS و لینوکس ARM64 در [صفحه Release پروژه slipstream-rust](https://github.com/Mygod/slipstream-rust/releases) هستند.
 
-> **توجه:** slipstream-client فقط برای **لینوکس** موجود است. نسخه ویندوز وجود ندارد (پروژه upstream پشتیبانی نمی‌کند). کاربران ویندوز فقط از dnstt استفاده کنند.
+> **توجه:** توسعه slipstream-rust متوقف شده و مخزن آن آرشیو شده است.
 
-محل قرارگیری: فایل `slipstream-client` (لینوکس) را کنار findns بگذارید.
+محل قرارگیری: فایل را کنار findns بگذارید. نیازی به تغییر نام `slipstream-client-linux-amd64` نیست.
+
+### vaydns-client چیست و چطور نصبش کنم؟
+
+`vaydns-client` کلاینت پروژه [VayDNS](https://github.com/net2share/vaydns) است که بر پایه dnstt ساخته شده. فایل سیستم خود را از [صفحه Release آن](https://github.com/net2share/vaydns/releases) دانلود کنید (مثلاً `vaydns-client-linux-amd64` یا `vaydns-client-windows-amd64.exe`) و کنار findns بگذارید. بعد به دستور اسکن `--vaydns` را اضافه کنید.
 
 ### کدام resolverها برای dnstt کار می‌کنند؟
 
 بدون فلگ `--pubkey` هم findns بررسی می‌کند کدام resolverها **قابلیت** کار با تانل DNS را دارند:
 
 - **resolve/tunnel**: یک ساب‌دامین رندوم TXT کوئری می‌زند (مثل کاری که dnstt-client می‌کند) و بررسی می‌کند resolver آن را فوروارد می‌کند
-- **edns**: بررسی می‌کند سایز payload بزرگ (1232 بایت) پشتیبانی می‌شود
+- **edns** (با فلگ `--edns`): بررسی می‌کند resolver بافر EDNS بزرگ (1232 بایت) را قبول می‌کند
 - **nxdomain**: بررسی می‌کند resolver جواب جعلی نمی‌دهد
 
 resolverهایی که همه این مراحل را پاس کنند، **با احتمال بالا** برای dnstt کار می‌کنند. فلگ `--pubkey` فقط تأیید نهایی (e2e) را اضافه می‌کند.
 
 ---
+
+<a id="tui"></a>
 
 ## 🖥️ حالت تعاملی (TUI) — ساده‌ترین روش استفاده
 
@@ -178,6 +192,8 @@ TUI شما را قدم به قدم راهنمایی می‌کند:
 | Custom CIDR | وارد کردن یک رنج CIDR دلخواه (مثلاً `5.52.0.0/16`) — تمام آی‌پی‌ها اسکن می‌شوند |
 | Custom file | بارگذاری فایل دلخواه (متنی یا JSON) |
 
+در حالت DoH فقط دو گزینه هست: سرورهای DoH داخلی یا فایل دلخواه.
+
 ### صفحه ۳: تنظیمات اسکن
 
 تنظیمات به ۴ بخش تقسیم شده:
@@ -195,33 +211,33 @@ TUI شما را قدم به قدم راهنمایی می‌کند:
 - **Skip Ping** — رد کردن تست ping (مفید اگر شبکه شما ICMP را بلاک می‌کند)
 - **Skip NXDOMAIN** — رد کردن تست تشخیص هایجک DNS
 - **EDNS Check** — تست پشتیبانی EDNS0 (مهم برای سرعت تانل)
-- **EDNS Size** — سایز بافر EDNS0 به بایت (پیش‌فرض: 1232). بزرگتر = سرعت بیشتر تانل. اگر فرگمنتیشن دارید، کمترش کنید (مثلاً 900)
+- **EDNS Size** — سایز بافر EDNS0 به بایت (پیش‌فرض: 1232). اگر فرگمنتیشن دارید، کمترش کنید (مثلاً 900)
 
 **بخش E2E (اختیاری):**
 - **E2E Testing** — به صورت پیش‌فرض خاموش است. وقتی روشن کنید:
-  - وضعیت باینری‌ها را نشان می‌دهد (✔ یا ✘ برای `dnstt-client` و `slipstream-client`)
-  - فیلدهای Pubkey، Cert Path، Query Size و E2E Timeout ظاهر می‌شوند
+  - وضعیت باینری‌ها را نشان می‌دهد (✔ یا ✘ برای هر کلاینت)
+  - فیلدهای Pubkey، VayDNS، Cert Path، Query Size و E2E Timeout ظاهر می‌شوند (Query Size فقط برای dnstt)
   - بدون باینری‌ها اسکن شروع نمی‌شود — ابتدا آن‌ها را نصب کنید
 
 **توضیح فیلدهای E2E:**
 
 - **Pubkey** — کلید عمومی سرور DNSTT. یک رشته ۶۴ کاراکتر هگز است که **موقع ساخت سرور DNSTT** ساخته می‌شود.
-  - فقط برای dnstt لازم است — برای Slipstream خالی بگذارید
+  - برای dnstt و VayDNS لازم است — برای Slipstream خالی بگذارید
   - مثال: `9e2bfd5b4e7644f14bbd74a41663e42bfa2a11497b04c88f7bc3d290144f7b37`
   - این کلید را از سرور خود می‌گیرید (فایل `server.pub` یا خروجی دستور راه‌اندازی سرور)
 
-- **Cert Path** — مسیر فایل گواهی TLS سرور Slipstream روی **سیستم خودتان**. (**فقط لینوکس** — در ویندوز این فیلد نمایش داده نمی‌شود)
+- **Cert Path** — مسیر فایل گواهی TLS سرور Slipstream روی **سیستم خودتان**.
   - فقط برای Slipstream لازم است — برای dnstt خالی بگذارید
   - این فایل روی سرور Slipstream شما ساخته می‌شود (معمولاً `cert.pem`)
   - باید یک بار از سرور به سیستم خود کپی کنید (مثلاً با `scp`) و مسیر لوکالش را وارد کنید
   - مثال: `/home/user/cert.pem`
 
 - **Query Size** — حداکثر سایز query DNS که dnstt-client می‌فرستد (بایت). پیش‌فرض: ۵۰.
-  - مقدار ۵۰ بهترین عملکرد را روی شبکه‌های فیلتر شده ایران دارد
+  - فقط با `dnstt-client` صفحه Release پروژه findns کار می‌کند
   - بعضی فیلترها query‌های بزرگ را بلاک می‌کنند — مقدار ۵۰ تا ۸۰ بهترین رنج است
   - مقدار ۰ = حداکثر ممکن (فقط برای شبکه‌های بدون فیلتر)
 
-- **E2E Timeout** — حداکثر زمان انتظار برای هر تست e2e (ثانیه). پیش‌فرض: ۱۵ ثانیه.
+- **E2E Timeout** — حداکثر زمان انتظار برای هر تست e2e (ثانیه). پیش‌فرض: ۳۰ ثانیه.
 
 **نکته مهم درباره Workers برای e2e:**
 - برای تست e2e، تعداد worker بالا (مثلاً ۵۰) می‌تواند سرور dnstt شما را overload کند
@@ -231,20 +247,22 @@ TUI شما را قدم به قدم راهنمایی می‌کند:
 
 هر فیلد یک توضیح در پایین صفحه نشان می‌دهد.
 
-**کلیدها:** `Space` برای تغییر وضعیت، `Tab/↓` فیلد بعدی، `Enter` روی Start Scan.
+**کلیدها:** `Space` برای تغییر وضعیت، `Tab/↓` فیلد بعدی، `Enter` روی Start Scan، `Esc` برگشت به صفحه قبل.
 
 ### صفحه ۴: پیشرفت اسکن
 
 نوار پیشرفت هر مرحله را با تعداد موفق/ناموفق نشان می‌دهد.
 
-- `q` — لغو (منتظر اتمام workerها می‌ماند)
-- `Ctrl+C` — خروج فوری
+- `q` — توقف اسکن، ذخیره نتایج تا همان لحظه و نمایش آن‌ها
+- `Ctrl+C` — توقف، ذخیره و خروج (دو بار = خروج فوری)
 
 ### صفحه ۵: نتایج
 
 جدول رتبه‌بندی ریزالورها با تمام متریک‌ها. `↑/↓` برای اسکرول. نتایج در فایل JSON ذخیره شده‌اند.
 
 ---
+
+<a id="install"></a>
 
 ## 2. نصب و راه‌اندازی
 
@@ -264,6 +282,13 @@ mv findns-linux-amd64 /usr/local/bin/findns
 curl -LO https://github.com/SamNet-dev/findns/releases/latest/download/findns-linux-arm64
 chmod +x findns-linux-arm64
 mv findns-linux-arm64 /usr/local/bin/findns
+```
+
+**Linux (ARMv7، ۳۲ بیتی — مثل Raspberry Pi قدیمی):**
+```bash
+curl -LO https://github.com/SamNet-dev/findns/releases/latest/download/findns-linux-armv7
+chmod +x findns-linux-armv7
+mv findns-linux-armv7 /usr/local/bin/findns
 ```
 
 **macOS (Intel):**
@@ -291,7 +316,7 @@ mv findns-darwin-arm64 /usr/local/bin/findns
 </div>
 
 ```bash
-findns --help
+findns --version
 ```
 
 <div dir="rtl">
@@ -317,9 +342,14 @@ go build -o findns ./cmd
 
 ```bash
 go install github.com/SamNet-dev/findns/cmd@latest
+
+# Go نام برنامه را cmd می‌گذارد. نام آن را عوض کنید:
+mv "$(go env GOPATH)/bin/cmd" "$(go env GOPATH)/bin/findns"
 ```
 
 <div dir="rtl">
+
+<a id="windows"></a>
 
 ### اجرا روی ویندوز 🪟
 
@@ -355,12 +385,13 @@ go build -o findns.exe ./cmd
 <div dir="rtl">
 
 **نکات ویندوز:**
-- **curl** از قبل در ویندوز 10/11 نصب است
-- اگر ping فیل می‌شود → cmd را **Run as Administrator** باز کنید
-- فایل `dnstt-client.exe` را کنار `findns.exe` بگذارید (slipstream در ویندوز موجود نیست)
+- اگر مرحله ping برای همه فیل می‌شود → `--skip-ping` را اضافه کنید
+- فایل `dnstt-client.exe` را کنار `findns.exe` بگذارید
 - در PowerShell برای ادامه دستورات طولانی از بک‌تیک `` ` `` استفاده کنید (به جای `\` در لینوکس)
 
 ---
+
+<a id="fetch"></a>
 
 ## 3. دریافت لیست Resolverها (fetch)
 
@@ -378,7 +409,7 @@ findns fetch -o resolvers.txt
 
 <div dir="rtl">
 
-این دستور از منبع trickest/resolvers حدود **17,000+** آی‌پی resolver عمومی را دانلود می‌کند.
+این دستور از منبع trickest/resolvers حدود **12,000** آی‌پی resolver عمومی را دانلود می‌کند.
 
 ### دانلود با resolverهای ایرانی (--local)
 
@@ -396,7 +427,7 @@ findns fetch -o resolvers.txt --local
 
 > **چرا resolverهای ایرانی مهم هستند؟** در شبکه ایران، resolverهای داخلی معمولاً سریع‌تر جواب می‌دهند و ممکن است محدودیت کمتری داشته باشند.
 
-> **برای پیدا کردن resolverهای جدید** که در لیست شناخته‌شده نیستند، از دستور [`findns local --discover`](#دستور-local---resolverهای-ایرانی-داخلی) استفاده کنید.
+> **برای پیدا کردن resolverهای جدید** که در لیست شناخته‌شده نیستند، از دستور [`findns local --discover`](#local) استفاده کنید.
 
 ### دانلود resolverهای DoH
 
@@ -408,11 +439,13 @@ findns fetch -o doh-resolvers.txt --doh
 
 <div dir="rtl">
 
-این دستور آدرس‌های DoH (DNS-over-HTTPS) را جمع‌آوری می‌کند: 19 سرویس معروف (Google, Cloudflare, Quad9, AdGuard و ...) + لیست‌های عمومی از GitHub.
+این دستور آدرس‌های DoH (DNS-over-HTTPS) را جمع‌آوری می‌کند: 18 سرویس معروف (Google, Cloudflare, Quad9, AdGuard و ...) + حدود 1,200 آدرس از لیست عمومی پروژه curl.
 
 > فایل خروجی به صورت خودکار deduplicate می‌شود (تکراری‌ها حذف می‌شوند).
 
 ---
+
+<a id="local"></a>
 
 ## 3.5. دستور local - resolverهای ایرانی داخلی
 
@@ -541,9 +574,11 @@ findns local --list-ranges
 
 ---
 
+<a id="tunnel-domain"></a>
+
 ## 3.6. تنظیم دامنه تانل (مهم — قبل از اسکن بخوانید)
 
-فلگ `--domain` در findns یک دامنه معمولی نیست — باید یک **ساب‌دامین با NS delegation** به سرور DNSTT/Slipstream شما باشد. بدون این تنظیم، مرحله `resolve/tunnel` همیشه 0% خواهد بود.
+فلگ `--domain` در findns یک دامنه معمولی نیست — باید یک **ساب‌دامین با NS delegation** به سرور DNSTT/VayDNS/Slipstream شما باشد. بدون این تنظیم، مرحله `resolve/tunnel` همیشه 0% خواهد بود.
 
 ### پیش‌نیازها
 
@@ -604,8 +639,9 @@ systemctl stop systemd-resolved
 systemctl disable systemd-resolved
 
 # دامنه در دستور dnstt باید دقیقاً با NS record مچ باشد:
-# ✅ dnstt-server ... -domain t.example.com    (اگر NS برای t ساخته‌اید)
-# ❌ dnstt-server ... -domain t2.example.com   (نام متفاوت = کار نمی‌کند)
+# ✅ dnstt-server -udp :53 -privkey-file server.key t.example.com 127.0.0.1:1080    (اگر NS برای t ساخته‌اید)
+# ❌ dnstt-server -udp :53 -privkey-file server.key t2.example.com 127.0.0.1:1080   (نام متفاوت = کار نمی‌کند)
+# (127.0.0.1:1080 آدرس پروکسی SOCKS یا SSH روی خود سرور است)
 ```
 
 <div dir="rtl">
@@ -618,10 +654,10 @@ systemctl disable systemd-resolved
 
 ```bash
 # از Google DoH بپرسید (ISP پورت 53 را intercept نمی‌تواند):
-curl -s "https://dns.google/resolve?name=t.example.com&type=NS"
+curl -s "https://dns.google/resolve?name=test.t.example.com&type=TXT"
 
-# جواب صحیح: "Status":0 و NS record در جواب
-# اگر "Status":3 = NXDOMAIN — تنظیم اشتباه است (بخش عیب‌یابی را ببینید)
+# جواب صحیح: آی‌پی سرور شما در فیلد Comment، مثلاً "Response from 1.2.3.4."
+# مقدار Status مهم نیست: خود dnstt-server به این کوئری "Status":3 جواب می‌دهد
 ```
 
 <div dir="rtl">
@@ -632,9 +668,10 @@ curl -s "https://dns.google/resolve?name=t.example.com&type=NS"
 
 ```bash
 # تست با dig (از خارج ایران یا VPS):
-dig t.example.com NS @8.8.8.8
+dig +trace test.t.example.com TXT
 
-# جواب صحیح باید شامل ns.example.com باشد.
+# خط آخر باید بگوید جواب از سرور شما آمده است:
+# ;; Received ... from 1.2.3.4#53(ns.example.com)
 ```
 
 <div dir="rtl">
@@ -645,7 +682,7 @@ dig t.example.com NS @8.8.8.8
 |--------|-------|
 | استفاده از دامنه اصلی (`--domain example.com`) به جای ساب‌دامین | resolve/tunnel فیل می‌شود چون NS دامنه اصلی به registrar اشاره می‌کند نه سرور شما |
 | فقط A record برای `t.example.com` بدون NS delegation | resolve/tunnel فیل می‌شود چون کوئری‌ها به سرور شما نمی‌رسند |
-| NS delegation تنظیم شده ولی سرور DNSTT روشن نیست | resolve/tunnel ممکن است پاس شود ولی e2e فیل می‌شود |
+| NS delegation تنظیم شده ولی سرور DNSTT روشن نیست | resolve/tunnel فیل می‌شود چون کسی به کوئری جواب نمی‌دهد |
 | استفاده از `t.example.com` به صورت واقعی (دامنه تست) | resolve/tunnel فیل می‌شود — باید دامنه خودتان باشد |
 | DNSSEC روشن است در Cloudflare | delegation بدون امضا می‌شود و بعضی resolverها NXDOMAIN برمی‌گردانند |
 | رکورد A برای `ns` روی Proxied (ابر نارنجی) | پورت 53 به سرور نمی‌رسد — باید DNS only (ابر خاکستری) باشد |
@@ -657,6 +694,8 @@ dig t.example.com NS @8.8.8.8
 
 > **اگر سرور DNSTT ندارید:** بدون `--domain` اسکن کنید. فقط مراحل ping/resolve/nxdomain اجرا می‌شود و resolverهای سالم را پیدا می‌کنید.
 
+<a id="domain-check"></a>
+
 ### عیب‌یابی: NXDOMAIN با وجود تنظیم صحیح
 
 اگر رکوردها درست به نظر می‌رسند ولی هنوز NXDOMAIN می‌گیرید، مرحله به مرحله چک کنید:
@@ -667,20 +706,21 @@ dig t.example.com NS @8.8.8.8
 
 ```bash
 # از ISP رد شوید — مستقیم از Google DoH بپرسید:
-curl -s "https://dns.google/resolve?name=t.example.com&type=NS"
+curl -s "https://dns.google/resolve?name=test.t.example.com&type=TXT"
 ```
 
 <div dir="rtl">
 
-- اگر `"Status":0` و NS record برگشت → Cloudflare درست کار می‌کند ✅
-- اگر `"Status":3` (NXDOMAIN) → ادامه دهید:
-  - فیلد `"Comment"` را بخوانید — نشان می‌دهد جواب از کجا آمده
+فیلد `"Comment"` را بخوانید — نشان می‌دهد جواب از کجا آمده. `"Status":3` (NXDOMAIN) به تنهایی خطا نیست، چون خود dnstt-server هم همین را جواب می‌دهد.
 
-**مرحله ۲: آیا NXDOMAIN از سرور شماست یا Cloudflare؟**
+**مرحله ۲: آیا جواب از سرور شماست یا Cloudflare؟**
 
 اگر Comment نوشته `"Response from [IP سرور شما]"`:
-- ✅ Cloudflare delegation درست کار می‌کند
-- ❌ مشکل از سرور شماست — چیزی روی پورت 53 دامنه را نمی‌شناسد
+- ✅ delegation درست کار می‌کند
+- اگر باز هم resolve/tunnel یا e2e فیل می‌شود، مشکل از سرور است → مرحله ۳
+
+اگر `"Status":2` (SERVFAIL) بود و نام سرور شما در Comment آمده:
+- ❌ delegation درست است ولی سرور جواب نمی‌دهد — سرور خاموش است یا پورت 53 بسته است (فایروال)
 
 اگر Comment نوشته `"Response from [IP دیگر]"` یا اصلاً Comment نداشت:
 - ❌ Cloudflare دامنه را سرو نمی‌کند — Nameserver registrar را چک کنید
@@ -717,18 +757,20 @@ systemctl disable systemd-resolved
 
 ```bash
 # دوباره تست کنید:
-curl -s "https://dns.google/resolve?name=t.example.com&type=A"
+curl -s "https://dns.google/resolve?name=test2.t.example.com&type=TXT"
 
-# اگر Status 0 برگشت = حل شد ✅
+# اگر آی‌پی سرور شما در Comment بود = حل شد ✅
 ```
 
 <div dir="rtl">
 
 > **نکته:** اگر از داخل ایران `dig` می‌زنید و NXDOMAIN می‌گیرید ولی تست DoH بالا جواب درست داد — مشکل از ISP شماست که پورت 53 را intercept می‌کند. این روی عملکرد تانل تأثیر ندارد چون ترافیک تانل رمزنگاری شده است.
 
-> **برای عیب‌یابی سایر مراحل اسکن** (ping، resolve، e2e، DoH) → [بخش ۷: عیب‌یابی مراحل اسکن](#-عیبیابی-مراحل-اسکن)
+> **برای عیب‌یابی سایر مراحل اسکن** (ping، resolve، e2e، DoH) → [بخش ۷: عیب‌یابی مراحل اسکن](#troubleshooting)
 
 ---
+
+<a id="scan"></a>
 
 ## 4. اسکن کامل (scan) - دستور اصلی
 
@@ -775,13 +817,14 @@ findns scan --domain t.example.com
 - متریک: `resolve_ms` (میلی‌ثانیه)
 
 **3. nxdomain** — آیا resolver جواب جعلی می‌دهد (hijack)؟ یک دامنه تصادفی غیرموجود (مثل `nxd-abc123.invalid`) را کوئری می‌کند. resolver سالم باید NXDOMAIN برگرداند. resolver هایجک‌شده جواب NOERROR با آی‌پی جعلی برمی‌گرداند.
-- متریک: `nxdomain_ok` (تعداد جواب‌های صحیح), `hijack` (0=سالم)
+- متریک: `nxdomain_ok` (تعداد جواب‌های صحیح)، `hijack` (تعداد جواب‌های جعلی، 0 = سالم)
 
-**4. edns** — resolver چه سایز payload DNS را پشتیبانی می‌کند؟ سایزهای مختلف تا مقدار `--edns-size` (پیش‌فرض 1232) تست می‌شود. هرچه بزرگ‌تر = تانل سریع‌تر.
-- متریک: `edns_max` (بزرگ‌ترین سایز payload کارآمد به بایت)
+**4. edns** (فقط با `--edns`) — resolver چه سایز بافر EDNS را قبول می‌کند؟ سایزهای مختلف تا مقدار `--edns-size` (پیش‌فرض 1232) تست می‌شود. resolver بدون EDNS حذف می‌شود.
+- متریک: `edns_max` (بزرگ‌ترین سایز بافر قبول‌شده به بایت)
+- جواب‌های این تست کوچک هستند؛ عبور جواب‌های بزرگ از شبکه را فقط تست e2e نشان می‌دهد
 - با `--edns-size 4096` سایزهای بزرگتر هم تست می‌شوند
 
-**5. resolve/tunnel** — آیا resolver کوئری‌های تانل را فوروارد می‌کند؟ یک ساب‌دامین رندوم TXT کوئری می‌زند (دقیقاً مثل dnstt-client) و بررسی می‌کند جوابی برمی‌گردد. NS delegation در DNS registrar لازم است تا کوئری‌ها به سرور شما برسند، ولی خود dnstt-server نیازی به جواب دادن NS ندارد.
+**5. resolve/tunnel** — آیا resolver کوئری‌های تانل را فوروارد می‌کند؟ یک ساب‌دامین رندوم TXT کوئری می‌زند (دقیقاً مثل dnstt-client) و بررسی می‌کند جواب از سرور شما برمی‌گردد. NS delegation در DNS registrar لازم است تا کوئری‌ها به سرور شما برسند، ولی خود dnstt-server نیازی به جواب دادن NS ندارد.
 - متریک: `resolve_ms` (میلی‌ثانیه)
 
 ### اسکن با تست واقعی تانل DNSTT (اختیاری)
@@ -799,8 +842,8 @@ findns scan -i resolvers.txt -o results.json \
 
 > با `--edns`: `ping -> nxdomain -> edns -> resolve/tunnel -> e2e/dnstt`
 
-نیازمند: `dnstt-client` در PATH. این مرحله واقعاً dnstt-client را اجرا می‌کند و Noise handshake رمزنگاری‌شده را از طریق هر resolver تست می‌کند. اگر handshake موفق شود = resolver برای تانل کار می‌کند.
-- متریک: `socks_ms` (زمان تا تکمیل Noise handshake)
+نیازمند: `dnstt-client` در PATH یا کنار findns. برای سرور VayDNS فلگ `--vaydns` را اضافه کنید (نیازمند `vaydns-client`). این مرحله واقعاً dnstt-client را اجرا می‌کند و Noise handshake رمزنگاری‌شده را از طریق هر resolver تست می‌کند. اگر handshake موفق شود = resolver برای تانل کار می‌کند.
+- متریک: `e2e_ms` (زمان تا رسیدن اولین داده از آن سر تانل)
 - پیشنهاد: `--workers 5` تا `--workers 10` برای e2e (تعداد بالا سرور را overload می‌کند)
 
 ### اسکن با تست واقعی Slipstream (اختیاری)
@@ -814,7 +857,9 @@ findns scan -i resolvers.txt -o results.json \
 
 <div dir="rtl">
 
-نیازمند: `slipstream-client` و `curl` در PATH (فقط لینوکس — slipstream در ویندوز موجود نیست)
+نیازمند: `slipstream-client` در PATH یا کنار findns
+
+> اگر سرور شما Slipstream است همیشه `--cert` را بدهید. slipstream-server به کوئری تست معمولی جواب نمی‌دهد و بدون `--cert` مرحله resolve/tunnel برای همه فیل می‌شود.
 
 ### اسکن DoH
 
@@ -848,18 +893,38 @@ findns scan -i doh-resolvers.txt -o results.json \
 | فلگ | توضیح | پیش‌فرض |
 |-----|-------|---------|
 | `--domain` | دامنه تانل (فعال‌سازی تست tunnel/edns) | — |
-| `--pubkey` | کلید عمومی سرور DNSTT (فعال‌سازی تست e2e) | — |
+| `--pubkey` | کلید عمومی سرور DNSTT یا VayDNS (فعال‌سازی تست e2e) | — |
+| `--vaydns` | تست e2e با `vaydns-client` به جای `dnstt-client` | `false` |
 | `--cert` | مسیر فایل گواهی Slipstream | — |
+| `--query-size` | حداکثر سایز کوئری‌های `dnstt-client` به بایت (0 = بدون محدودیت) | `50` |
 | `--doh` | حالت DoH به جای UDP | `false` |
 | `--skip-ping` | رد کردن مرحله ping (مفید اگر ICMP مسدود باشد) | `false` |
-| `--edns` | فعال‌سازی تست سایز EDNS payload (اختیاری) | `false` |
-| `--edns-size` | سایز بافر EDNS0 به بایت — بزرگتر = سرعت بیشتر، کمتر کنید اگر فرگمنتیشن دارید | `1232` |
-| `--cidr` | اسکن مستقیم رنج CIDR بدون فایل ورودی (مثلاً `--cidr 5.52.0.0/16`) | — |
+| `--edns` | فعال‌سازی تست EDNS (اختیاری) | `false` |
+| `--edns-size` | سایز بافر EDNS0 به بایت — کمتر کنید اگر فرگمنتیشن دارید | `1232` |
+| `--cidr` | اسکن مستقیم رنج CIDR بدون فایل ورودی (مثلاً `--cidr 5.52.0.0/16`، حداکثر 1 میلیون آی‌پی) | — |
+| `--cidr-file` | فایل متنی با یک رنج CIDR در هر خط | — |
+| `--batch` | هر بار N resolver اسکن و بعد از هر دسته ذخیره می‌شود | `0` (خاموش) |
+| `--resume` | ادامه اسکن قبلی: آی‌پی‌هایی که در فایل خروجی هستند رد می‌شوند | `false` |
 | `--skip-nxdomain` | رد کردن بررسی هایجک | `false` |
 | `--top` | تعداد نتایج برتر در خروجی ترمینال | `10` |
-| `--output-ips` | خروجی لیست آی‌پی ساده کنار فایل JSON | خودکار |
+| `--output-ips` | فایل لیست ساده آی‌پی‌های موفق | `<output>_ips.txt` |
+
+### اسکن طولانی: توقف و ادامه
+
+</div>
+
+```bash
+# بعد از هر 1,000 resolver نتایج ذخیره می‌شود
+findns scan --domain t.example.com --batch 1000 --resume
+```
+
+<div dir="rtl">
+
+با `Ctrl+C` می‌توانید هر لحظه متوقف کنید؛ نتایج تا همان‌جا ذخیره می‌شود. برای ادامه همین دستور را دوباره بزنید. `--resume` فقط با همان دامنه و همان مراحل کار می‌کند. resolverهایی که تا آخر تست نشده بودند دوباره تست می‌شوند.
 
 ---
+
+<a id="commands"></a>
 
 ## 5. دستورات جداگانه
 
@@ -898,7 +963,7 @@ findns resolve tunnel -i resolvers.txt -o tunnel-results.json --domain t.example
 
 <div dir="rtl">
 
-یک ساب‌دامین رندوم TXT کوئری می‌زند (مثل dnstt-client) و بررسی می‌کند resolver آن را به سرور authoritative فوروارد می‌کند. خود dnstt-server نیازی به جواب دادن NS ندارد — فقط NS delegation در DNS registrar (مثل Cloudflare) لازم است.
+یک ساب‌دامین رندوم TXT کوئری می‌زند (مثل dnstt-client) و بررسی می‌کند resolver آن را به سرور authoritative فوروارد می‌کند. خود dnstt-server نیازی به جواب دادن NS ندارد — فقط NS delegation در DNS registrar (مثل Cloudflare) لازم است. برای سرور Slipstream فلگ `--slipstream` را اضافه کنید.
 
 ### nxdomain - تشخیص هایجک DNS
 
@@ -925,7 +990,7 @@ findns edns -i resolvers.txt -o edns-results.json --domain t.example.com --edns-
 
 <div dir="rtl">
 
-سایزهای 512, 900 و 1232 بایت را تست می‌کند.
+از سایز `--edns-size` (پیش‌فرض 1232) شروع می‌کند و اگر قبول نشد سایزهای کوچک‌تر (900 و 512) را تست می‌کند. برای سرور Slipstream فلگ `--slipstream` را اضافه کنید.
 
 ---
 
@@ -933,23 +998,22 @@ findns edns -i resolvers.txt -o edns-results.json --domain t.example.com --edns-
 
 تست e2e فقط بررسی DNS نیست — **واقعاً یک تانل باز می‌کند و ترافیک رد می‌کند.** برای این کار به موارد زیر نیاز دارید:
 
-**۱. سرور تانل فعال:** شما باید یک سرور DNSTT یا Slipstream **از قبل راه‌اندازی کرده باشید** روی یک VPS. بدون سرور، تست e2e نمی‌تواند کار کند چون باید واقعاً به سرور وصل شود.
+**۱. سرور تانل فعال:** شما باید یک سرور DNSTT، VayDNS یا Slipstream **از قبل راه‌اندازی کرده باشید** روی یک VPS. بدون سرور، تست e2e نمی‌تواند کار کند چون باید واقعاً به سرور وصل شود.
 
-**۲. باینری کلاینت:** فایل `dnstt-client` باید کنار findns باشد. (نحوه نصب: [بخش ۱ - dnstt-client چیست؟](#dnstt-client-چیست-و-چطور-نصبش-کنم)). برای Slipstream: فقط لینوکس — `slipstream-client` نسخه ویندوز ندارد.
+**۲. باینری کلاینت:** فایل `dnstt-client` باید کنار findns باشد. (نحوه نصب: [بخش ۱ - dnstt-client چیست؟](#dnstt-client)). برای VayDNS فایل `vaydns-client` و برای Slipstream فایل `slipstream-client` لازم است.
 
 **۳. کلید یا گواهی سرور:**
 
-برای **DNSTT** — به `--pubkey` نیاز دارید:
+برای **DNSTT** و **VayDNS** — به `--pubkey` نیاز دارید:
 - یک رشته ۶۴ کاراکتر هگز که موقع ساخت سرور DNSTT ساخته می‌شود
 - از فایل `server.pub` روی سرور می‌گیرید: `cat /etc/dnstt/server.pub`
 - مثال: `9e2bfd5b4e7644f14bbd74a41663e42bfa2a11497b04c88f7bc3d290144f7b37`
 - ⚠️ فقط محتوای خالص hex — اگر فایل دانلود می‌کنید حتماً Raw بگیرید نه صفحه HTML
 
-برای **Slipstream** (فقط لینوکس) — به `--cert` نیاز دارید:
+برای **Slipstream** — به `--cert` نیاز دارید:
 - فایل `cert.pem` که روی سرور Slipstream ساخته می‌شود
 - باید یک بار از سرور به سیستم خود کپی کنید: `scp user@vps:/path/to/cert.pem ~/cert.pem`
 - سپس مسیر لوکال را به findns بدهید: `--cert /home/user/cert.pem`
-- ⚠️ slipstream-client نسخه ویندوز ندارد — کاربران ویندوز فقط از dnstt استفاده کنند
 
 > **اگر سرور تانل ندارید:** فقط تا مرحله `tunnel` (بررسی فوروارد کوئری) می‌توانید تست کنید. این مرحله بررسی می‌کند resolver **قابلیت** ساپورت تانل را دارد، ولی تضمین واقعی نمی‌دهد. برای تضمین واقعی باید e2e بزنید.
 
@@ -968,11 +1032,23 @@ findns e2e dnstt -i resolvers.txt -o e2e-results.json \
 
 این دستور برای هر ریزالور:
 1. `dnstt-client` را اجرا می‌کند
-2. یک پروکسی SOCKS لوکال باز می‌کند
-3. با `curl` از طریق پروکسی یک درخواست HTTP ارسال می‌کند
-4. اگر جواب آمد = ریزالور واقعاً کار می‌کند
+2. از طریق تانل به برنامه آن سر تانل وصل می‌شود (پروکسی SOCKS5 با رمز یا بدون رمز، یا SSH)
+3. اگر داده برگشت = ریزالور واقعاً کار می‌کند
 
-نیازمند: `dnstt-client` و `curl` و سرور DNSTT فعال
+نیازمند: `dnstt-client` و سرور DNSTT فعال
+
+### e2e vaydns - تست واقعی تانل VayDNS
+
+</div>
+
+```bash
+findns e2e vaydns -i resolvers.txt -o e2e-results.json \
+  --domain t.example.com --pubkey abc123...
+```
+
+<div dir="rtl">
+
+نیازمند: `vaydns-client` و سرور VayDNS فعال. برای resolverهای DoH فلگ `--doh` را اضافه کنید.
 
 ### e2e slipstream - تست واقعی تانل Slipstream
 
@@ -985,7 +1061,7 @@ findns e2e slipstream -i resolvers.txt -o e2e-results.json \
 
 <div dir="rtl">
 
-نیازمند: `slipstream-client` و `curl` و سرور Slipstream فعال
+نیازمند: `slipstream-client` و سرور Slipstream فعال
 
 ### doh resolve - تست DoH Resolution
 
@@ -997,12 +1073,12 @@ findns doh resolve -i doh-resolvers.txt -o doh-results.json --domain google.com
 
 <div dir="rtl">
 
-### doh resolve tunnel - تست فوروارد کوئری تانل از طریق DoH
+### doh tunnel - تست فوروارد کوئری تانل از طریق DoH
 
 </div>
 
 ```bash
-findns doh resolve tunnel -i doh-resolvers.txt -o doh-tunnel-results.json \
+findns doh tunnel -i doh-resolvers.txt -o doh-tunnel-results.json \
   --domain t.example.com
 ```
 
@@ -1019,9 +1095,11 @@ findns doh e2e -i doh-resolvers.txt -o doh-e2e-results.json \
 
 <div dir="rtl">
 
-نیازمند: `dnstt-client` و `curl`
+نیازمند: `dnstt-client`
 
 ---
+
+<a id="chain"></a>
 
 ## 6. پایپلاین سفارشی (chain)
 
@@ -1050,7 +1128,7 @@ findns chain -i resolvers.txt -o results.json \
   --step "nxdomain:count=2" \
   --step "edns:domain=t.example.com" \
   --step "resolve/tunnel:domain=t.example.com" \
-  --step "e2e/dnstt:domain=t.example.com,pubkey=abc123,timeout=10"
+  --step "e2e/dnstt:domain=t.example.com,pubkey=<key>,timeout=20"
 ```
 
 <div dir="rtl">
@@ -1059,7 +1137,9 @@ findns chain -i resolvers.txt -o results.json \
 
 **پارامترهای مشترک:**
 - `count=N` — تعداد تلاش (پیش‌فرض: مقدار فلگ `-c`)
-- `timeout=N` — تایم‌اوت به ثانیه (پیش‌فرض: مقدار فلگ `-t`)
+- `timeout=N` — تایم‌اوت به ثانیه (پیش‌فرض: مقدار فلگ `-t`، و برای مراحل e2e مقدار `--e2e-timeout`)
+
+مراحل `doh/` آدرس URL تست می‌کنند و بقیه آی‌پی، پس نمی‌توانند در یک chain باشند.
 
 ### لیست تمام stepها
 
@@ -1071,10 +1151,12 @@ findns chain -i resolvers.txt -o results.json \
 | `nxdomain` | — | `hijack`, `nxdomain_ok` |
 | `edns` | `domain` | `edns_max` |
 | `e2e/dnstt` | `domain`, `pubkey` | `e2e_ms` |
-| `e2e/slipstream` | `domain`, `cert` | `e2e_ms` |
+| `e2e/vaydns` | `domain`, `pubkey` | `e2e_ms` |
+| `e2e/slipstream` | `domain` (`cert` اختیاری است) | `e2e_ms` |
 | `doh/resolve` | `domain` | `resolve_ms` |
 | `doh/resolve/tunnel` | `domain` | `resolve_ms` |
 | `doh/e2e` | `domain`, `pubkey` | `e2e_ms` |
+| `doh/e2e/vaydns` | `domain`, `pubkey` | `e2e_ms` |
 
 **مثال DoH chain:**
 
@@ -1084,18 +1166,22 @@ findns chain -i resolvers.txt -o results.json \
 findns chain -i doh-resolvers.txt -o results.json \
   --step "doh/resolve:domain=google.com" \
   --step "doh/resolve/tunnel:domain=t.example.com" \
-  --step "doh/e2e:domain=t.example.com,pubkey=abc123"
+  --step "doh/e2e:domain=t.example.com,pubkey=<key>"
 ```
 
 <div dir="rtl">
 
 ---
 
+<a id="troubleshooting"></a>
+
 ## 7. عیب‌یابی مراحل اسکن
 
-> اگر هر مرحله‌ای pass rate خیلی پایین (نزدیک 0%) دارد، **مشکل از resolverها نیست** — مشکل از تنظیمات شماست. ابتدا [جدول خلاصه (7.6)](#76-خلاصه-سریع-عیبیابی) را ببینید، سپس بخش مربوطه را بخوانید.
+> اگر هر مرحله‌ای pass rate خیلی پایین (نزدیک 0%) دارد، **مشکل از resolverها نیست** — مشکل از تنظیمات شماست. ابتدا [جدول خلاصه (7.6)](#t-summary) را ببینید، سپس بخش مربوطه را بخوانید.
 
 ---
+
+<a id="t-ping"></a>
 
 ### 7.1. ping - همه فیل شدند (0%)
 
@@ -1123,6 +1209,8 @@ findns chain -i resolvers.txt -o results.json \
 > **نکته:** رد کردن ping به معنی این نیست که resolverها بد هستند — فقط ICMP بلاک شده. resolve و بقیه مراحل هنوز کار می‌کنند.
 
 ---
+
+<a id="t-resolve"></a>
 
 ### 7.2. resolve - همه فیل شدند (0%)
 
@@ -1158,6 +1246,8 @@ dig google.com @8.8.8.8
 
 ---
 
+<a id="t-nxdomain"></a>
+
 ### 7.3. nxdomain - خیلی‌ها فیل شدند
 
 > **علامت:** تعداد زیادی resolver در مرحله nxdomain فیل می‌شوند
@@ -1179,11 +1269,13 @@ findns scan -i resolvers.txt -o results.json --skip-nxdomain
 
 ---
 
+<a id="t-e2e"></a>
+
 ### 7.4. e2e - تست واقعی تانل فیل شد (0%)
 
 > **علامت:** مرحله e2e/dnstt یا e2e/slipstream گزارش 0% pass rate می‌دهد
 
-این مرحله واقعاً یک تانل باز می‌کند، پس نیاز به تنظیمات بیشتری دارد. **هر ۷ مورد زیر را به ترتیب چک کنید:**
+این مرحله واقعاً یک تانل باز می‌کند، پس نیاز به تنظیمات بیشتری دارد. **موارد زیر را به ترتیب چک کنید.** اگر هیچ resolverی پاس نشود، findns دلیل اولین خطا را هم در خط `First failure` می‌نویسد:
 
 **۱. باینری پیدا نشد؟**
 
@@ -1206,13 +1298,13 @@ which slipstream-client  # برای Slipstream
 
 ```bash
 # ❌ اشتباه: استفاده از pubkey برای Slipstream
-findns e2e slipstream --domain s.example.com --pubkey abc123...
+findns e2e slipstream -i resolvers.txt --domain s.example.com --pubkey abc123...
 
 # ✅ درست: DNSTT از --pubkey استفاده می‌کند
-findns e2e dnstt --domain t.example.com --pubkey abc123...
+findns e2e dnstt -i resolvers.txt --domain t.example.com --pubkey abc123...
 
 # ✅ درست: Slipstream از --cert استفاده می‌کند
-findns e2e slipstream --domain s.example.com --cert /path/to/cert.pem
+findns e2e slipstream -i resolvers.txt --domain s.example.com --cert /path/to/cert.pem
 ```
 
 <div dir="rtl">
@@ -1237,9 +1329,9 @@ ss -ulnp | grep :53
 </div>
 
 ```bash
-# پیش‌فرض 15 ثانیه — برای شبکه کند بیشتر کنید:
+# پیش‌فرض 30 ثانیه — برای شبکه کند بیشتر کنید:
 findns scan -i resolvers.txt -o results.json \
-  --domain t.example.com --pubkey abc123... --e2e-timeout 20
+  --domain t.example.com --pubkey abc123... --e2e-timeout 60
 ```
 
 <div dir="rtl">
@@ -1251,7 +1343,7 @@ findns scan -i resolvers.txt -o results.json \
 
 **۵. pubkey اشتباه:**
 - pubkey باید دقیقاً همان کلیدی باشد که سرور DNSTT با آن اجرا شده
-- اگر pubkey اشتباه باشد، dnstt-client بدون پیام خطا فیل می‌شود
+- اگر pubkey اشتباه باشد، dnstt-client پیام خطا نمی‌دهد و تست فقط تایم‌اوت می‌شود
 
 **۶. تست دستی:**
 
@@ -1271,12 +1363,12 @@ kill %1
 
 <div dir="rtl">
 
-**۸. پورت‌ها در تداخل:**
-- findns از پورت‌های 30000 به بالا برای تست استفاده می‌کند
-- اگر سرویس دیگری این پورت‌ها را گرفته، تست فیل می‌شود
-- با `--port-base` پورت شروع را تغییر دهید (فقط در chain)
+**۷. نسخه dnstt-client:**
+- اگر findns می‌گوید این `dnstt-client` فلگ `-mtu` ندارد و شبکه شما کوئری‌های بزرگ را مسدود می‌کند، نسخه صفحه Release پروژه findns را دانلود کنید
 
 ---
+
+<a id="t-doh"></a>
 
 ### 7.5. DoH - اسکن DoH resolver ها
 
@@ -1322,7 +1414,7 @@ findns scan -i doh-resolvers.txt -o doh-results.json --doh \
 | doh/resolve/tunnel همه فیل شد (0%) | NS delegation اشتباه | بخش 3.6 را بخوانید — همان تنظیمات DNS لازم است |
 | doh/e2e همه فیل شد (0%) | سرور تانل خاموش | `ss -ulnp \| grep :53` روی سرور چک کنید |
 | فایل ورودی قبول نمی‌شود | فرمت اشتباه | هر خط باید URL کامل باشد: `https://dns.google/dns-query` |
-| `--doh` فراموش شده | findns فکر می‌کند URLها آی‌پی هستند و skip می‌کند | حتماً `--doh` اضافه کنید |
+| `--doh` فراموش شده | بدون `--doh` فقط آی‌پی قبول می‌شود و findns آدرس‌های URL را رد می‌کند | حتماً `--doh` اضافه کنید |
 
 > **مهم:** تنظیمات DNS (بخش 3.6) برای DoH هم لازم است! فرقی نمی‌کند resolver UDP باشد یا DoH — NS delegation و سرور تانل باید درست تنظیم شده باشند.
 
@@ -1346,23 +1438,27 @@ https://dns.quad9.net/dns-query
 
 ---
 
+<a id="t-summary"></a>
+
 ### 7.6. خلاصه سریع عیب‌یابی
 
 > **ابتدا اینجا نگاه کنید** — مرحله‌ای که فیل شده را پیدا کنید و راهنمای سریع را دنبال کنید:
 
 | مرحله | 0% شد؟ چرا؟ | اولین قدم | بخش راهنما |
 |-------|-------------|-----------|-----------|
-| ping | ICMP بلاک شده | `--skip-ping` استفاده کنید | [7.1](#71-ping---همه-فیل-شدند-0) |
-| resolve | پورت 53 بلاک یا لیست خراب | `dig google.com @8.8.8.8` تست کنید | [7.2](#72-resolve---همه-فیل-شدند-0) |
-| nxdomain | resolverها hijack می‌کنند | طبیعی‌ست — فیلتر درست کار می‌کند | [7.3](#73-nxdomain---خیلیها-فیل-شدند) |
+| ping | ICMP بلاک شده | `--skip-ping` استفاده کنید | [7.1](#t-ping) |
+| resolve | پورت 53 بلاک یا لیست خراب | `dig google.com @8.8.8.8` تست کنید | [7.2](#t-resolve) |
+| nxdomain | resolverها hijack می‌کنند | طبیعی‌ست — فیلتر درست کار می‌کند | [7.3](#t-nxdomain) |
 | edns | resolver قدیمی | طبیعی‌ست — EDNS پشتیبانی نمی‌شود | — |
-| resolve/tunnel | DNS delegation اشتباه | `curl` تست DoH بخش 3.6 | [3.6 عیب‌یابی](#عیبیابی-nxdomain-با-وجود-تنظیم-صحیح) |
-| e2e/dnstt | سرور یا باینری یا pubkey | چک‌لیست ۷ مرحله‌ای | [7.4](#74-e2e---تست-واقعی-تانل-فیل-شد-0) |
-| e2e/slipstream | سرور یا باینری یا cert | چک‌لیست ۷ مرحله‌ای | [7.4](#74-e2e---تست-واقعی-تانل-فیل-شد-0) |
-| doh/resolve | لیست DoH خراب یا `--doh` فراموش شده | `findns fetch --doh` دوباره بگیرید | [7.5](#75-doh---اسکن-doh-resolver-ها) |
-| doh/e2e | ترکیب مشکلات DoH + e2e | هر دو بخش را چک کنید | [7.4](#74-e2e---تست-واقعی-تانل-فیل-شد-0) + [7.5](#75-doh---اسکن-doh-resolver-ها) |
+| resolve/tunnel | DNS delegation اشتباه | `curl` تست DoH بخش 3.6 | [3.6 عیب‌یابی](#domain-check) |
+| e2e/dnstt یا e2e/vaydns | سرور یا باینری یا pubkey | چک‌لیست بخش 7.4 | [7.4](#t-e2e) |
+| e2e/slipstream | سرور یا باینری یا cert | چک‌لیست بخش 7.4 | [7.4](#t-e2e) |
+| doh/resolve | لیست DoH خراب یا `--doh` فراموش شده | `findns fetch --doh` دوباره بگیرید | [7.5](#t-doh) |
+| doh/e2e | ترکیب مشکلات DoH + e2e | هر دو بخش را چک کنید | [7.4](#t-e2e) + [7.5](#t-doh) |
 
 ---
+
+<a id="flags"></a>
 
 ## ⚙️ فلگ‌های عمومی
 
@@ -1372,12 +1468,12 @@ https://dns.quad9.net/dns-query
 |-----|------|-------|---------|
 | `--input` | `-i` | فایل ورودی (متنی یا JSON). اگر داده نشود، از 7,800+ resolver ایرانی داخلی استفاده می‌شود | لیست داخلی |
 | `--output` | `-o` | فایل خروجی JSON | `results.json` |
-| `--output-ips` | — | خروجی لیست آی‌پی ساده (هر خط یک آی‌پی) کنار JSON | خودکار |
 | `--timeout` | `-t` | تایم‌اوت هر تلاش (ثانیه) | `3` |
 | `--count` | `-c` | تعداد تلاش برای هر IP | `3` |
 | `--workers` | — | تعداد workerهای موازی | `50` |
-| `--e2e-timeout` | — | تایم‌اوت تست‌های e2e (ثانیه) | `15` |
+| `--e2e-timeout` | — | تایم‌اوت تست‌های e2e (ثانیه) | `30` |
 | `--include-failed` | — | IPهای فیل‌شده از ورودی JSON را هم اسکن کن | `false` |
+| `--version` | `-v` | نمایش نسخه برنامه | — |
 
 **تنظیم workers:**
 - بدون e2e (فقط DNS): `--workers 50` پیش‌فرض خوبه، تا `--workers 100` هم مشکلی نداره
@@ -1390,6 +1486,8 @@ https://dns.quad9.net/dns-query
 - سرور خارجی (پاسخ سریع): `-t 2`
 
 ---
+
+<a id="io"></a>
 
 ## 8. فرمت ورودی و خروجی
 
@@ -1414,9 +1512,9 @@ https://dns.quad9.net/dns-query
 
 <div dir="rtl">
 
-**حذف تکراری‌ها:** آی‌پی‌های تکراری به صورت خودکار حذف می‌شوند و تعداد تکراری‌ها در stderr گزارش می‌شود. **کامنت اینلاین:** هر چیزی بعد از ` #` (فاصله + #) از انتهای خط حذف می‌شود.
+**حذف تکراری‌ها:** آی‌پی‌های تکراری به صورت خودکار حذف می‌شوند و تعداد تکراری‌ها در stderr گزارش می‌شود. **کامنت اینلاین:** فقط اولین بخش هر خط خوانده می‌شود؛ هر چیزی بعد از فاصله، ویرگول یا `#` نادیده گرفته می‌شود. پورت هم نادیده گرفته می‌شود چون findns همیشه از پورت 53 استفاده می‌کند.
 
-**پشتیبانی از CIDR:** رنج‌هایی مثل `1.2.3.0/24` به صورت خودکار به آی‌پی‌های تکی تبدیل می‌شوند (آدرس شبکه و broadcast حذف می‌شوند). این قابلیت برای اسکن بلوک‌های آی‌پی منطقه‌ای (مثل فایل‌های `iran-ipv4.cidrs`) بسیار مفید است. اگر تعداد آی‌پی‌ها بیش از 100,000 باشد هشدار نمایش داده می‌شود.
+**پشتیبانی از CIDR:** رنج‌هایی مثل `1.2.3.0/24` به صورت خودکار به آی‌پی‌های تکی تبدیل می‌شوند (آدرس شبکه و broadcast حذف می‌شوند). این قابلیت برای اسکن بلوک‌های آی‌پی منطقه‌ای (مثل فایل‌های `iran-ipv4.cidrs`) بسیار مفید است. اگر تعداد آی‌پی‌ها بیش از 100,000 باشد هشدار نمایش داده می‌شود. حداکثر برای یک فایل حدود 16.7 میلیون آی‌پی است.
 
 برای DoH:
 
@@ -1431,7 +1529,7 @@ https://cloudflare-dns.com/dns-query
 
 **حالت 2: خروجی JSON از اسکن قبلی**
 
-خروجی هر اسکن می‌تواند ورودی اسکن بعدی باشد! به صورت پیش‌فرض فقط IPهای passed (موفق) استفاده می‌شوند. با فلگ `--include-failed` همه IPها دوباره تست می‌شوند.
+خروجی هر اسکن می‌تواند ورودی اسکن بعدی باشد! به صورت پیش‌فرض فقط IPهای passed (موفق) استفاده می‌شوند. با فلگ `--include-failed` همه IPها دوباره تست می‌شوند. فایل ورودی نمی‌تواند همان فایل خروجی باشد.
 
 </div>
 
@@ -1450,6 +1548,8 @@ findns resolve -i step1.json -o step2.json --domain google.com
 
 ```json
 {
+  "domain": "t.example.com",
+  "pipeline": ["ping", "nxdomain", "edns", "resolve/tunnel"],
   "steps": [
     {
       "name": "ping",
@@ -1482,10 +1582,14 @@ findns resolve -i step1.json -o step2.json --domain google.com
 - **steps:** خلاصه هر مرحله (چند تا تست شد، چند تا پاس شد)
 - **passed:** لیست resolverهای موفق با متریک‌ها (مرتب شده بر اساس عملکرد)
 - **failed:** لیست resolverهای ناموفق
+- **domain** و **pipeline:** چه دامنه و چه مراحلی تست شده (برای `--resume`)
+- **interrupted** و **partial:** فقط وقتی اسکن را متوقف کرده باشید. `partial` یعنی resolver بعضی مراحل را پاس کرده ولی تا آخر تست نشده است
 
-**فایل `_ips.txt`:** کنار فایل JSON، یک فایل `_ips.txt` هم خودکار ساخته می‌شود (مثلاً `results_ips.txt`). این فایل فقط شامل آی‌پی‌های موفق است (هر خط یک آی‌پی) — برای استفاده مستقیم در اسکریپت‌ها و ابزارهای دیگر.
+**فایل `_ips.txt`:** در `scan` و TUI، کنار فایل JSON، یک فایل `_ips.txt` هم خودکار ساخته می‌شود (مثلاً `results_ips.txt`). این فایل فقط شامل آی‌پی‌های موفق است (هر خط یک آی‌پی) — برای استفاده مستقیم در اسکریپت‌ها و ابزارهای دیگر.
 
 ---
+
+<a id="scenarios"></a>
 
 ## 9. سناریوهای عملی
 
@@ -1506,7 +1610,7 @@ dnstt-client -udp BEST_IP:53 -pubkey-file server.pub t.mysite.com 127.0.0.1:1080
 
 <div dir="rtl">
 
-نتایج به صورت TUI نمایش داده می‌شود و در results.json ذخیره می‌شود. اولین IP در لیست passed بهترین resolver است.
+نتایج در ترمینال نمایش داده می‌شود و در results.json ذخیره می‌شود. اولین IP در لیست passed بهترین resolver است.
 
 ### سناریو 2: پیدا کردن resolver DoH برای DNSTT
 
@@ -1525,7 +1629,7 @@ dnstt-client -doh BEST_URL -pubkey-file server.pub t.mysite.com 127.0.0.1:1080
 
 <div dir="rtl">
 
-### سناریو 3: اسکن سریع (فقط ping + resolve)
+### سناریو 3: اسکن سریع (ping + resolve)
 
 </div>
 
@@ -1631,7 +1735,7 @@ findns به صورت خودکار:
 1. هر رنج CIDR را به آی‌پی‌های تکی تبدیل می‌کند (مثلاً `/24` = 254 آی‌پی)
 2. آدرس شبکه و broadcast را حذف می‌کند
 3. تعداد رنج‌ها و آی‌پی‌های expand شده را نشان می‌دهد
-4. اگر بیش از 100,000 آی‌پی باشد هشدار می‌دهد
+4. اگر بیش از 100,000 آی‌پی باشد هشدار می‌دهد (`--cidr` بیش از 1 میلیون آی‌پی قبول نمی‌کند؛ برای آن از `-i` استفاده کنید)
 
 **ترکیب CIDR با آی‌پی‌های تکی:** می‌توانید در یک فایل هم رنج CIDR و هم آی‌پی تکی داشته باشید:
 
@@ -1678,30 +1782,27 @@ findns scan -i resolvers.txt -o results.json \
 
 ---
 
+<a id="tips"></a>
+
 ## 10. نکات و ترفندها
 
 **نکته 1: سرعت اسکن**
-25,000 resolver با 50 worker حدود 5-15 دقیقه طول می‌کشد (بسته به شبکه). با `--workers 100` سریع‌تر می‌شود اما بار بیشتری روی سرور می‌گذارد.
+زمان اسکن بیشتر به resolverهای مرده بستگی دارد، چون هر کدام تا پایان تایم‌اوت صبر می‌کنند. اگر نصف 10,000 resolver مرده باشند، مرحله ping با 50 worker حدود 5 تا 15 دقیقه طول می‌کشد. با `-c 1` و `-t 2` سریع‌تر می‌شود. با `--workers 100` سریع‌تر می‌شود اما بار بیشتری روی سرور می‌گذارد.
 
 **نکته 2: مرتب‌سازی نتایج**
 نتایج بر اساس آخرین مرحله مرتب می‌شوند:
-- اگر آخرین مرحله edns باشد: بر اساس `edns_max`
+- اگر آخرین مرحله edns باشد: بر اساس `edns_max` (بزرگ‌ترین اول)
 - اگر آخرین مرحله resolve/tunnel باشد: بر اساس `resolve_ms`
 - اگر آخرین مرحله e2e باشد: بر اساس `e2e_ms`
 
 **نکته 3: کجا اجرا کنیم؟**
-بهترین جا یک سرور VPS است (نه کامپیوتر شخصی). چون سرور اینترنت پایدار و سریع دارد. می‌توانید روی همان سروری که DNSTT server دارید اجرا کنید.
+روی همان شبکه‌ای که می‌خواهید از تانل استفاده کنید (مثلاً اینترنت خانه یا موبایل خودتان). resolverی که از یک سرور خارج از ایران جواب می‌دهد، ممکن است از شبکه شما در دسترس نباشد و برعکس.
 
 **نکته 4: --top**
 به صورت پیش‌فرض 10 نتیجه برتر در ترمینال نمایش داده می‌شود. برای دیدن بیشتر: `findns scan ... --top 50`. تمام نتایج همیشه در فایل JSON ذخیره می‌شوند.
 
 **نکته 5: edns_max چقدر مهم است؟**
-- `512`: حداقل (تانل کند)
-- `900`: خوب
-- `1232`: عالی (پیش‌فرض — سریع‌ترین تانل)
-- `4096`: اگر شبکه اجازه بدهد — با `--edns-size 4096` تست کنید
-
-resolverهایی با `edns_max` بالاتر بهترین انتخاب هستند. با `--edns-size` می‌توانید سایز بافر را تغییر دهید — اگر در شبکه شما فرگمنتیشن اتفاق می‌افتد، مقدار کمتری (مثلاً 900) تنظیم کنید.
+این عدد بزرگ‌ترین سایز بافری است که resolver قبول کرده است. `1232` (پیش‌فرض) برای تانل خوب است و `512` تانل را کند می‌کند. برای سایز بزرگ‌تر با `--edns-size 4096` تست کنید. سرعت واقعی را فقط تست e2e (`e2e_ms`) نشان می‌دهد. اگر در شبکه شما فرگمنتیشن اتفاق می‌افتد، مقدار کمتری (مثلاً 900) تنظیم کنید.
 
 **نکته 6: هایجک چیست و چرا مهم است؟**
 بعضی ISPها و resolverها وقتی دامنه‌ای وجود ندارد، به جای NXDOMAIN شما را به صفحه تبلیغاتی یا صفحه خطای خودشان هدایت می‌کنند. این resolverها ممکن است تانل DNS را خراب کنند.
@@ -1713,11 +1814,11 @@ resolverهایی با `edns_max` بالاتر بهترین انتخاب هستن
 برای اکثر کاربران scan کافی است.
 
 **نکته 8: اگر خطای "permission denied" گرفتید**
-ping نیاز به دسترسی خاص دارد: `sudo findns scan ...` یا از `--skip-ping` استفاده کنید.
+برنامه ping در بعضی سیستم‌ها نیاز به دسترسی خاص دارد: `sudo findns scan ...` یا از `--skip-ping` استفاده کنید. اگر سیستم اصلاً برنامه ping نداشته باشد، `scan` این مرحله را خودکار رد می‌کند.
 
 **نکته 9: اگر هیچ resolver پاس نشد**
 - timeout را افزایش دهید: `-t 5` یا `-t 10`
-- count را کم کنید: `-c 1`
+- count را زیاد کنید: `-c 5` (یک جواب موفق کافی است)
 - `--skip-nxdomain` امتحان کنید
 - `--skip-ping` امتحان کنید
 - مطمئن شوید دامنه تانل درست تنظیم شده (NS record)
@@ -1741,5 +1842,11 @@ findns به صورت کامل آفلاین کار می‌کند:
 - `fetch` اگر دانلود شکست بخورد، خودکار از لیست داخلی استفاده می‌کند
 
 ساده‌ترین دستور ممکن: `findns scan --domain t.example.com`
+
+**نکته 12: یک resolver چه مدت کار می‌کند؟**
+زمان مشخصی ندارد: به resolver، اینترنت شما و فیلترینگ بستگی دارد. چند resolver نگه دارید، نه فقط اولی. وقتی تانل کند یا قطع شد، لیست خود را دوباره تست کنید: `findns scan -i results.json -o today.json --domain t.example.com`
+
+**نکته 13: MasterDnsVPN**
+با `findns scan --domain <دامنه شما>` ببینید کدام resolverها به سرور شما می‌رسند و آی‌پی‌های `results_ips.txt` را در لیست resolverهای کلاینت MasterDnsVPN بگذارید. findns برای آن تست e2e ندارد.
 
 </div>
