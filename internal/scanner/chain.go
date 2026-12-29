@@ -3,8 +3,12 @@ package scanner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"slices"
+	"sort"
 	"time"
 )
 
@@ -13,7 +17,6 @@ type Step struct {
 	Timeout time.Duration
 	Check   CheckFunc
 	SortBy  string
-	Limit   int // if > 0, only pass top N results to the next step
 }
 
 type StepResult struct {
@@ -25,156 +28,188 @@ type StepResult struct {
 }
 
 type ChainReport struct {
-	Steps  []StepResult `json:"steps"`
-	Passed []IPRecord   `json:"passed"`
-	Failed []IPRecord   `json:"failed"`
+	// Domain and Pipeline say what was tested, so that --resume does not mix the
+	// results of two different scans.
+	Domain   string   `json:"domain,omitempty"`
+	Pipeline []string `json:"pipeline,omitempty"`
+
+	Steps []StepResult `json:"steps"`
+
+	// Passed holds only resolvers that passed every step of the pipeline.
+	Passed []IPRecord `json:"passed"`
+	Failed []IPRecord `json:"failed"`
+
+	// An interrupted scan leaves resolvers that passed some steps and were not
+	// tested further. They are neither passed nor failed.
+	Interrupted bool       `json:"interrupted,omitempty"`
+	Partial     []IPRecord `json:"partial,omitempty"`
 }
 
 type ProgressFactory func(stepName string) ProgressFunc
 
-func RunChain(ips []string, workers int, steps []Step, newProgress ProgressFactory) ChainReport {
-	return runChain(context.Background(), ips, workers, steps, newProgress, false)
-}
+// RunChain runs the steps one after another. Only resolvers that pass a step go
+// on to the next one. A line per step goes to log, if log is not nil.
+func RunChain(ctx context.Context, ips []string, workers int, steps []Step, newProgress ProgressFactory, log io.Writer) ChainReport {
+	if log == nil {
+		log = io.Discard
+	}
+	fmt.Fprintf(log, "chain: %d IPs, %d steps\n", len(ips), len(steps))
 
-// RunChainQuiet runs the chain without printing step-by-step logs (for scan command which has its own summary).
-func RunChainQuiet(ips []string, workers int, steps []Step, newProgress ProgressFactory) ChainReport {
-	return runChain(context.Background(), ips, workers, steps, newProgress, true)
-}
-
-func RunChainCtx(ctx context.Context, ips []string, workers int, steps []Step, newProgress ProgressFactory) ChainReport {
-	return runChain(ctx, ips, workers, steps, newProgress, false)
-}
-
-func RunChainQuietCtx(ctx context.Context, ips []string, workers int, steps []Step, newProgress ProgressFactory) ChainReport {
-	return runChain(ctx, ips, workers, steps, newProgress, true)
-}
-
-func runChain(ctx context.Context, ips []string, workers int, steps []Step, newProgress ProgressFactory, quiet bool) ChainReport {
-	if !quiet {
-		fmt.Fprintf(os.Stderr, "chain: %d IPs, %d steps\n", len(ips), len(steps))
+	report := ChainReport{Pipeline: StepNames(steps)}
+	metrics := make(map[string]Metrics)
+	current := ips
+	records := func(ips []string) []IPRecord {
+		out := make([]IPRecord, 0, len(ips))
+		for _, ip := range ips {
+			out = append(out, IPRecord{IP: ip, Metrics: metrics[ip]})
+		}
+		return out
 	}
 
-	current := ips
-	allFailed := make(map[string]struct{})
-	accumulated := make(map[string]Metrics)
-	var stepResults []StepResult
-
-	for _, step := range steps {
-		// Stop between steps if interrupted
+	for i, step := range steps {
 		if ctx.Err() != nil {
-			break
+			report.Interrupted = true
+			if i > 0 {
+				report.Partial = records(current)
+			}
+			return report
 		}
-
 		var progress ProgressFunc
 		if newProgress != nil {
 			progress = newProgress(step.Name)
 		}
 
 		start := time.Now()
-		results := RunPoolCtx(ctx, current, workers, step.Timeout, step.Check, progress)
-		elapsed := time.Since(start)
+		results := RunPool(ctx, current, workers, step.Timeout, step.Check, progress)
+		sr := StepResult{Name: step.Name, Tested: len(results), Seconds: time.Since(start).Seconds()}
 
-		var passed, failed int
-		var nextIPs []string
+		verdict := make(map[string]Result, len(results))
 		for _, r := range results {
-			if r.OK {
-				passed++
-				nextIPs = append(nextIPs, r.IP)
-				// Merge metrics into accumulated map
-				if accumulated[r.IP] == nil {
-					accumulated[r.IP] = make(Metrics)
+			verdict[r.IP] = r
+		}
+		// Go through the old order: resolvers that tie on this step then keep
+		// their rank from the step before.
+		var passed, untested []string
+		for _, ip := range current {
+			r, tested := verdict[ip]
+			switch {
+			case !tested:
+				untested = append(untested, ip)
+			case r.OK:
+				passed = append(passed, ip)
+				if metrics[ip] == nil {
+					metrics[ip] = make(Metrics)
 				}
 				for k, v := range r.Metrics {
-					accumulated[r.IP][k] = v
+					metrics[ip][k] = v
 				}
-			} else {
-				failed++
-				allFailed[r.IP] = struct{}{}
+			default:
+				report.Failed = append(report.Failed, IPRecord{IP: ip})
 			}
 		}
-
-		// Sort passed results by step's primary metric
 		if step.SortBy != "" {
-			SortByMetric(results, step.SortBy)
-			nextIPs = nil
-			for _, r := range results {
-				if r.OK {
-					nextIPs = append(nextIPs, r.IP)
-				}
+			sort.SliceStable(passed, func(a, b int) bool {
+				return metricLess(metrics[passed[a]], metrics[passed[b]], step.SortBy)
+			})
+		}
+		sr.Passed, sr.Failed = len(passed), sr.Tested-len(passed)
+		report.Steps = append(report.Steps, sr)
+		fmt.Fprintf(log, "  %-18s %d tested | %d pass | %d fail | %.1fs\n",
+			step.Name+":", sr.Tested, sr.Passed, sr.Failed, sr.Seconds)
+
+		if len(untested) > 0 {
+			report.Interrupted = true
+			if i == len(steps)-1 {
+				report.Passed = records(passed)
+				passed = nil
 			}
+			if i > 0 {
+				passed = append(passed, untested...)
+			}
+			report.Partial = records(passed)
+			return report
 		}
-
-		sr := StepResult{
-			Name:    step.Name,
-			Tested:  len(results),
-			Passed:  passed,
-			Failed:  failed,
-			Seconds: elapsed.Seconds(),
-		}
-		stepResults = append(stepResults, sr)
-
-		if !quiet {
-			fmt.Fprintf(os.Stderr, "  %-18s %d tested | %d pass | %d fail | %.1fs\n",
-				step.Name+":", sr.Tested, sr.Passed, sr.Failed, sr.Seconds)
-		}
-
-		// Apply limit: only pass top N to next step
-		if step.Limit > 0 && len(nextIPs) > step.Limit {
-			nextIPs = nextIPs[:step.Limit]
-		}
-
-		current = nextIPs
+		current = passed
 	}
-
-	// Build IPRecord slices with accumulated metrics
-	passedRecords := make([]IPRecord, 0, len(current))
-	for _, ip := range current {
-		passedRecords = append(passedRecords, IPRecord{IP: ip, Metrics: accumulated[ip]})
-	}
-
-	failedRecords := make([]IPRecord, 0, len(allFailed))
-	for ip := range allFailed {
-		failedRecords = append(failedRecords, IPRecord{IP: ip})
-	}
-
-	report := ChainReport{
-		Steps:  stepResults,
-		Passed: passedRecords,
-		Failed: failedRecords,
-	}
-	if report.Passed == nil {
-		report.Passed = []IPRecord{}
-	}
-
-	if !quiet {
-		totalDuration := 0.0
-		for _, sr := range stepResults {
-			totalDuration += sr.Seconds
-		}
-		fmt.Fprintf(os.Stderr, "\n  chain: %d passed | %d failed | %.1fs\n",
-			len(report.Passed), len(report.Failed), totalDuration)
-	}
-
+	report.Passed = records(current)
 	return report
 }
 
-func WriteChainReport(report ChainReport, path string) error {
-	data, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return err
+func StepNames(steps []Step) []string {
+	names := make([]string, len(steps))
+	for i, s := range steps {
+		names[i] = s.Name
 	}
-	return os.WriteFile(path, data, 0644)
+	return names
 }
 
-// LoadChainReport reads a previously saved ChainReport from disk.
-func LoadChainReport(path string) (ChainReport, error) {
+// Merge adds the results of another run of the same pipeline.
+func (r *ChainReport) Merge(other ChainReport) {
+	for _, s := range other.Steps {
+		i := slices.IndexFunc(r.Steps, func(have StepResult) bool { return have.Name == s.Name })
+		if i < 0 {
+			r.Steps = append(r.Steps, s)
+			continue
+		}
+		r.Steps[i].Tested += s.Tested
+		r.Steps[i].Passed += s.Passed
+		r.Steps[i].Failed += s.Failed
+		r.Steps[i].Seconds += s.Seconds
+	}
+	r.Passed = append(r.Passed, other.Passed...)
+	r.Failed = append(r.Failed, other.Failed...)
+	r.Partial = append(r.Partial, other.Partial...)
+	r.Interrupted = r.Interrupted || other.Interrupted
+}
+
+// Rank sorts the passed resolvers in the order that one run of the steps gives:
+// by the metric of the last step, then of the step before it, and so on.
+func (r *ChainReport) Rank(steps []Step) {
+	sort.SliceStable(r.Passed, func(i, j int) bool {
+		a, b := r.Passed[i].Metrics, r.Passed[j].Metrics
+		for k := len(steps) - 1; k >= 0; k-- {
+			if key := steps[k].SortBy; key != "" {
+				if metricLess(a, b, key) {
+					return true
+				}
+				if metricLess(b, a, key) {
+					return false
+				}
+			}
+		}
+		return false
+	})
+}
+
+// LoadForResume reads the report of an earlier scan. It refuses a file that does
+// not belong to the same domain and steps. ok is false if there is no such file.
+func LoadForResume(path, domain string, steps []Step) (report ChainReport, ok bool, err error) {
 	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return report, false, nil
+	}
 	if err != nil {
-		return ChainReport{}, err
+		return report, false, err
 	}
-	var report ChainReport
 	if err := json.Unmarshal(raw, &report); err != nil {
-		return ChainReport{}, err
+		return report, false, fmt.Errorf("%s is damaged or not a findns report (%w); move it away to start over", path, err)
 	}
-	return report, nil
+	if len(report.Pipeline) == 0 && len(report.Steps) == 0 {
+		return report, false, fmt.Errorf("%s is not the result of a scan; use another -o file", path)
+	}
+	// Reports from before v0.3.0 have no pipeline and no domain, only steps.
+	have := report.Pipeline
+	if len(have) == 0 {
+		for _, s := range report.Steps {
+			have = append(have, s.Name)
+		}
+	}
+	want := StepNames(steps)
+	if !slices.Equal(have, want) || (len(report.Pipeline) > 0 && report.Domain != domain) {
+		return report, false, fmt.Errorf("%s is from another scan (domain %q, steps %v), but this one has domain %q, steps %v; use another -o file",
+			path, report.Domain, have, domain, want)
+	}
+	// Resolvers that were not tested to the end are tested again from the start.
+	report.Partial, report.Interrupted = nil, false
+	return report, true, nil
 }

@@ -2,15 +2,18 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/SamNet-dev/findns/internal/data"
+	"github.com/SamNet-dev/findns/internal/scanner"
 	"github.com/spf13/cobra"
 )
 
@@ -38,30 +41,7 @@ var dohResolverSources = []struct {
 	name string
 	url  string
 }{
-	{"public-doh-servers", "https://raw.githubusercontent.com/crypt0rr/public-doh-servers/master/dns-resolvers.txt"},
-}
-
-// Well-known DoH endpoints that are always included
-var wellKnownDoH = []string{
-	"https://dns.google/dns-query",
-	"https://cloudflare-dns.com/dns-query",
-	"https://dns.quad9.net/dns-query",
-	"https://doh.opendns.com/dns-query",
-	"https://dns.nextdns.io/dns-query",
-	"https://doh.cleanbrowsing.org/doh/security-filter/",
-	"https://dns.adguard-dns.com/dns-query",
-	"https://doh.mullvad.net/dns-query",
-	"https://dns.switch.ch/dns-query",
-	"https://dns.digitale-gesellschaft.ch/dns-query",
-	"https://doh.libredns.gr/dns-query",
-	"https://dns.aa.net.uk/dns-query",
-	"https://odvr.nic.cz/dns-query",
-	"https://doh.applied-privacy.net/query",
-	"https://dns.twnic.tw/dns-query",
-	"https://doh-jp.blahdns.com/dns-query",
-	"https://doh-de.blahdns.com/dns-query",
-	"https://doh.ffmuc.net/dns-query",
-	"https://dns.njal.la/dns-query",
+	{"curl/wiki DNS-over-HTTPS", "https://raw.githubusercontent.com/wiki/curl/curl/DNS-over-HTTPS.md"},
 }
 
 func runFetch(cmd *cobra.Command, args []string) error {
@@ -69,12 +49,16 @@ func runFetch(cmd *cobra.Command, args []string) error {
 	localMode, _ := cmd.Flags().GetBool("local")
 	dohMode, _ := cmd.Flags().GetBool("doh")
 
+	if dohMode && localMode {
+		return errors.New("--local adds UDP resolvers; it cannot be used with --doh")
+	}
+
 	seen := make(map[string]struct{})
 	var entries []string
 
 	if dohMode {
 		// Add well-known DoH endpoints
-		for _, url := range wellKnownDoH {
+		for _, url := range scanner.WellKnownDoH {
 			if _, exists := seen[url]; !exists {
 				seen[url] = struct{}{}
 				entries = append(entries, url)
@@ -144,16 +128,9 @@ func runFetch(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	f, err := os.Create(output)
-	if err != nil {
+	if err := writeLines(output, entries); err != nil {
 		return err
 	}
-	defer f.Close()
-
-	for _, entry := range entries {
-		fmt.Fprintln(f, entry)
-	}
-
 	fmt.Fprintf(os.Stderr, "wrote %d entries to %s\n", len(entries), output)
 	return nil
 }
@@ -200,16 +177,37 @@ func fetchURLList(url string) ([]string, error) {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	var urls []string
-	sc := bufio.NewScanner(io.LimitReader(resp.Body, 10*1024*1024))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasPrefix(line, "https://") {
-			urls = append(urls, line)
-		}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+	if err != nil {
+		return nil, err
 	}
-	return urls, sc.Err()
+	return findDoHURLs(string(body)), nil
+}
+
+var dohURLRegex = regexp.MustCompile(`(https://[\w.:\[\]-]+/(?:[\w.-]+/)*dns-query)(?:[^\w-]|$)`)
+
+// findDoHURLs finds DoH endpoints in a text or Markdown list.
+func findDoHURLs(text string) []string {
+	var urls []string
+	for _, m := range dohURLRegex.FindAllStringSubmatch(text, -1) {
+		urls = append(urls, m[1])
+	}
+	return urls
+}
+
+// writeLines writes a list, one entry per line.
+func writeLines(path string, lines []string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriter(f)
+	for _, line := range lines {
+		fmt.Fprintln(w, line)
+	}
+	err = w.Flush()
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	return err
 }

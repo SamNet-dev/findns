@@ -1,10 +1,10 @@
 package main
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"os"
-	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,13 +15,29 @@ import (
 
 var chainCmd = &cobra.Command{
 	Use:   "chain",
-	Short: "Run multiple scan steps in sequence, passing results in-memory",
-	RunE:  runChain,
+	Short: "Run your own sequence of scan steps",
+	Long: `Run your own sequence of scan steps. Only resolvers that pass a step go on to
+the next one.
+
+A step is "type" or "type:key=value,key=value". Every step accepts count and
+timeout (in seconds). Steps:
+  ping, nxdomain
+  resolve, resolve/tunnel, edns       domain
+  e2e/dnstt, e2e/vaydns               domain, pubkey
+  e2e/slipstream                      domain, cert (optional)
+  doh/resolve, doh/resolve/tunnel     domain
+  doh/e2e, doh/e2e/vaydns             domain, pubkey`,
+	Example: `  findns chain -i list.txt -o out.json --step ping:count=1 --step resolve:domain=google.com`,
+	RunE:    runChain,
 }
 
 func init() {
-	chainCmd.Flags().StringArray("step", nil, `scan steps in "type:key=val,key=val" format`)
-	chainCmd.Flags().Int("port-base", 30000, "base port for e2e SOCKS proxies")
+	f := chainCmd.Flags()
+	f.StringArray("step", nil, `scan step in "type:key=val,key=val" format (repeat for more steps)`)
+	f.Int("port-base", 0, "")
+	f.MarkDeprecated("port-base", "findns now picks free ports by itself")
+	f.Int("edns-size", defaults.EDNSSize, "EDNS0 buffer size in bytes")
+	f.Int("query-size", defaults.QuerySize, "cap the size of the dnstt-client queries, in bytes (0 = no cap)")
 	chainCmd.MarkFlagRequired("step")
 	rootCmd.AddCommand(chainCmd)
 }
@@ -32,191 +48,221 @@ type stepConfig struct {
 }
 
 func parseStepFlag(raw string) (stepConfig, error) {
-	raw = strings.TrimSpace(raw)
-	name, paramStr, hasParams := strings.Cut(raw, ":")
-
-	if name == "" {
-		return stepConfig{}, fmt.Errorf("empty step type")
+	name, paramStr, _ := strings.Cut(strings.TrimSpace(raw), ":")
+	if name = strings.TrimSpace(name); name == "" {
+		return stepConfig{}, errors.New("empty --step")
 	}
-
 	params := make(map[string]string)
-	if hasParams && paramStr != "" {
+	if paramStr != "" {
 		for _, kv := range strings.Split(paramStr, ",") {
 			k, v, ok := strings.Cut(kv, "=")
+			k = strings.TrimSpace(k)
 			if !ok || k == "" {
 				return stepConfig{}, fmt.Errorf("invalid param %q in step %q", kv, name)
 			}
-			params[k] = v
+			params[k] = strings.TrimSpace(v)
 		}
 	}
-
 	return stepConfig{name: name, params: params}, nil
 }
 
-func buildStep(cfg stepConfig, defaultTimeout, defaultCount int, ports chan int, binPaths map[string]string) (scanner.Step, error) {
-	stepTimeout := defaultTimeout
-	if v, ok := cfg.params["timeout"]; ok {
-		t, err := strconv.Atoi(v)
-		if err != nil {
-			return scanner.Step{}, fmt.Errorf("step %q: invalid timeout %q", cfg.name, v)
-		}
-		stepTimeout = t
-	}
-	dur := time.Duration(stepTimeout) * time.Second
+type chainOptions struct {
+	ednsSize, querySize int
+	slipstream          bool // the chain has an e2e/slipstream step
+}
 
-	stepCount := defaultCount
-	if v, ok := cfg.params["count"]; ok {
-		c, err := strconv.Atoi(v)
-		if err != nil {
-			return scanner.Step{}, fmt.Errorf("step %q: invalid count %q", cfg.name, v)
+// stepParams lists the parameters of each step besides count and timeout.
+var stepParams = map[string][]string{
+	"ping":               nil,
+	"nxdomain":           nil,
+	"resolve":            {"domain"},
+	"resolve/tunnel":     {"domain"},
+	"edns":               {"domain"},
+	"e2e/dnstt":          {"domain", "pubkey"},
+	"e2e/vaydns":         {"domain", "pubkey"},
+	"e2e/slipstream":     {"domain", "cert"},
+	"doh/resolve":        {"domain"},
+	"doh/resolve/tunnel": {"domain"},
+	"doh/e2e":            {"domain", "pubkey"},
+	"doh/e2e/vaydns":     {"domain", "pubkey"},
+}
+
+func buildStep(cfg stepConfig, opts chainOptions) (scanner.Step, error) {
+	fail := func(err error) (scanner.Step, error) {
+		return scanner.Step{}, fmt.Errorf("step %q: %w", cfg.name, err)
+	}
+	allowed, known := stepParams[cfg.name]
+	if !known {
+		return scanner.Step{}, fmt.Errorf("unknown step type %q", cfg.name)
+	}
+	for k := range cfg.params {
+		if k != "count" && k != "timeout" && !slices.Contains(allowed, k) {
+			return fail(fmt.Errorf("unknown param %q", k))
 		}
-		stepCount = c
+	}
+	number := func(key string, def, limit int) (int, error) {
+		v, ok := cfg.params[key]
+		if !ok {
+			return def, nil
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return 0, fmt.Errorf("invalid %s %q", key, v)
+		}
+		return n, scanner.CheckRange(key, n, 1, limit)
+	}
+
+	secs := timeout
+	if strings.Contains(cfg.name, "e2e") {
+		secs = e2eTimeout
+	}
+	secs, err := number("timeout", secs, 3600)
+	if err != nil {
+		return fail(err)
+	}
+	n, err := number("count", count, 100)
+	if err != nil {
+		return fail(err)
+	}
+	domain, pubkey, cert := cfg.params["domain"], cfg.params["pubkey"], cfg.params["cert"]
+	if slices.Contains(allowed, "domain") {
+		if domain == "" {
+			return fail(errors.New("missing required param 'domain'"))
+		}
+		if err := scanner.CheckDomain(domain); err != nil {
+			return fail(err)
+		}
+	}
+	if slices.Contains(allowed, "pubkey") {
+		if pubkey == "" {
+			return fail(errors.New("missing required param 'pubkey'"))
+		}
+		if err := scanner.CheckPubkey(pubkey); err != nil {
+			return fail(err)
+		}
+	}
+	if cert != "" {
+		if err := scanner.CheckCert(cert); err != nil {
+			return fail(err)
+		}
+	}
+
+	step := scanner.Step{Name: cfg.name, Timeout: time.Duration(secs) * time.Second, SortBy: "resolve_ms"}
+	bin := ""
+	client := map[string]string{
+		"e2e/dnstt": "dnstt-client", "doh/e2e": "dnstt-client",
+		"e2e/vaydns": "vaydns-client", "doh/e2e/vaydns": "vaydns-client",
+		"e2e/slipstream": "slipstream-client",
+	}[cfg.name]
+	if client != "" {
+		step.SortBy = "e2e_ms"
+		if bin, err = findBinary(client); err != nil {
+			return fail(err)
+		}
+		if client == "dnstt-client" && opts.querySize > 0 && !scanner.SupportsMTU(bin) {
+			note(scanner.NoMTUNote)
+		}
 	}
 
 	switch cfg.name {
 	case "ping":
-		return scanner.Step{Name: "ping", Timeout: dur, Check: scanner.PingCheck(stepCount), SortBy: "ping_ms"}, nil
-
-	case "resolve":
-		domain, ok := cfg.params["domain"]
-		if !ok || domain == "" {
-			return scanner.Step{}, fmt.Errorf("step %q: missing required param 'domain'", cfg.name)
+		if err := scanner.PingAvailable(); err != nil {
+			return fail(fmt.Errorf("this system has no ping program: %w", err))
 		}
-		return scanner.Step{Name: "resolve", Timeout: dur, Check: scanner.ResolveCheck(domain, stepCount), SortBy: "resolve_ms"}, nil
-
-	case "resolve/tunnel":
-		domain, ok := cfg.params["domain"]
-		if !ok || domain == "" {
-			return scanner.Step{}, fmt.Errorf("step %q: missing required param 'domain'", cfg.name)
-		}
-		return scanner.Step{Name: "resolve/tunnel", Timeout: dur, Check: scanner.TunnelCheck(domain, stepCount), SortBy: "resolve_ms"}, nil
-
-	case "e2e/dnstt":
-		domain, ok := cfg.params["domain"]
-		if !ok || domain == "" {
-			return scanner.Step{}, fmt.Errorf("step %q: missing required param 'domain'", cfg.name)
-		}
-		pubkey, ok := cfg.params["pubkey"]
-		if !ok || pubkey == "" {
-			return scanner.Step{}, fmt.Errorf("step %q: missing required param 'pubkey'", cfg.name)
-		}
-		return scanner.Step{Name: "e2e/dnstt", Timeout: dur, Check: scanner.DnsttCheckBin(binPaths["dnstt-client"], domain, pubkey, ports), SortBy: "socks_ms"}, nil
-
-	case "e2e/slipstream":
-		domain, ok := cfg.params["domain"]
-		if !ok || domain == "" {
-			return scanner.Step{}, fmt.Errorf("step %q: missing required param 'domain'", cfg.name)
-		}
-		cert := cfg.params["cert"]
-		return scanner.Step{Name: "e2e/slipstream", Timeout: dur, Check: scanner.SlipstreamCheckBin(binPaths["slipstream-client"], domain, cert, ports), SortBy: "e2e_ms"}, nil
-
+		step.Check, step.SortBy = scanner.PingCheck(n), "ping_ms"
 	case "nxdomain":
-		return scanner.Step{Name: "nxdomain", Timeout: dur, Check: scanner.NXDomainCheck(stepCount), SortBy: "hijack"}, nil
-
+		step.Check, step.SortBy = scanner.NXDomainCheck(n), "hijack"
 	case "edns":
-		domain, ok := cfg.params["domain"]
-		if !ok || domain == "" {
-			return scanner.Step{}, fmt.Errorf("step %q: missing required param 'domain'", cfg.name)
-		}
-		return scanner.Step{Name: "edns", Timeout: dur, Check: scanner.EDNSCheck(domain, stepCount), SortBy: "edns_max"}, nil
-
+		step.Check, step.SortBy = scanner.EDNSCheck(domain, n, opts.ednsSize, opts.slipstream), "edns_max"
+	case "resolve":
+		step.Check = scanner.ResolveCheck(domain, n, opts.ednsSize)
+	case "resolve/tunnel":
+		step.Check = scanner.TunnelCheck(domain, n, opts.ednsSize, opts.slipstream)
 	case "doh/resolve":
-		domain, ok := cfg.params["domain"]
-		if !ok || domain == "" {
-			return scanner.Step{}, fmt.Errorf("step %q: missing required param 'domain'", cfg.name)
-		}
-		return scanner.Step{Name: "doh/resolve", Timeout: dur, Check: scanner.DoHResolveCheck(domain, stepCount), SortBy: "resolve_ms"}, nil
-
+		step.Check = scanner.DoHResolveCheck(domain, n)
 	case "doh/resolve/tunnel":
-		domain, ok := cfg.params["domain"]
-		if !ok || domain == "" {
-			return scanner.Step{}, fmt.Errorf("step %q: missing required param 'domain'", cfg.name)
-		}
-		return scanner.Step{Name: "doh/resolve/tunnel", Timeout: dur, Check: scanner.DoHTunnelCheck(domain, stepCount), SortBy: "resolve_ms"}, nil
-
+		step.Check = scanner.DoHTunnelCheck(domain, n)
+	case "e2e/dnstt":
+		step.Check = scanner.DnsttCheck(bin, domain, pubkey, opts.querySize)
 	case "doh/e2e":
-		domain, ok := cfg.params["domain"]
-		if !ok || domain == "" {
-			return scanner.Step{}, fmt.Errorf("step %q: missing required param 'domain'", cfg.name)
-		}
-		pubkey, ok := cfg.params["pubkey"]
-		if !ok || pubkey == "" {
-			return scanner.Step{}, fmt.Errorf("step %q: missing required param 'pubkey'", cfg.name)
-		}
-		return scanner.Step{Name: "doh/e2e", Timeout: dur, Check: scanner.DoHDnsttCheckBin(binPaths["dnstt-client"], domain, pubkey, ports), SortBy: "e2e_ms"}, nil
-
-	default:
-		return scanner.Step{}, fmt.Errorf("unknown step type %q", cfg.name)
+		step.Check = scanner.DoHDnsttCheck(bin, domain, pubkey, opts.querySize)
+	case "e2e/vaydns":
+		step.Check = scanner.VaydnsCheck(bin, domain, pubkey, false)
+	case "doh/e2e/vaydns":
+		step.Check = scanner.VaydnsCheck(bin, domain, pubkey, true)
+	case "e2e/slipstream":
+		step.Check = scanner.SlipstreamCheck(bin, domain, cert)
 	}
+	return step, nil
 }
 
 func runChain(cmd *cobra.Command, args []string) error {
-	stepFlags, _ := cmd.Flags().GetStringArray("step")
-	portBase, _ := cmd.Flags().GetInt("port-base")
-
-	// Parse all steps first (fail-fast)
-	configs := make([]stepConfig, 0, len(stepFlags))
-	for _, raw := range stepFlags {
-		cfg, err := parseStepFlag(raw)
-		if err != nil {
-			return err
-		}
-		configs = append(configs, cfg)
-	}
-
-	// Pre-flight: check required binaries for e2e steps
-	binPaths := make(map[string]string) // "dnstt-client" -> resolved path
-	for _, cfg := range configs {
-		switch cfg.name {
-		case "e2e/dnstt", "doh/e2e":
-			if _, ok := binPaths["dnstt-client"]; !ok {
-				bin, err := findBinary("dnstt-client")
-				if err != nil {
-					return fmt.Errorf("step %q requires dnstt-client: %w", cfg.name, err)
-				}
-				binPaths["dnstt-client"] = bin
-			}
-		case "e2e/slipstream":
-			if _, ok := binPaths["slipstream-client"]; !ok {
-				bin, err := findBinary("slipstream-client")
-				if err != nil {
-					return fmt.Errorf("step %q requires slipstream-client: %w", cfg.name, err)
-				}
-				binPaths["slipstream-client"] = bin
-			}
-		}
-	}
-
-	// Shared port pool for e2e steps
-	ports := scanner.PortPool(portBase, workers)
-
-	// Build all steps
-	steps := make([]scanner.Step, 0, len(configs))
-	for _, cfg := range configs {
-		s, err := buildStep(cfg, timeout, count, ports, binPaths)
-		if err != nil {
-			return err
-		}
-		steps = append(steps, s)
-	}
-
-	ips, err := loadInput()
-	if err != nil {
+	raw, _ := cmd.Flags().GetStringArray("step")
+	var opts chainOptions
+	opts.ednsSize, _ = cmd.Flags().GetInt("edns-size")
+	opts.querySize, _ = cmd.Flags().GetInt("query-size")
+	if err := errors.Join(
+		scanner.CheckEDNSSize(opts.ednsSize),
+		scanner.CheckQuerySize(opts.querySize),
+	); err != nil {
 		return err
 	}
 
-	if outputFile == "" {
-		return fmt.Errorf("--output / -o flag is required")
+	opts.slipstream = slices.ContainsFunc(raw, func(r string) bool {
+		name, _, _ := strings.Cut(r, ":")
+		return strings.TrimSpace(name) == "e2e/slipstream"
+	})
+
+	var steps []scanner.Step
+	doh := false
+	for i, r := range raw {
+		cfg, err := parseStepFlag(r)
+		if err != nil {
+			return err
+		}
+		step, err := buildStep(cfg, opts)
+		if err != nil {
+			return err
+		}
+		isDoH := strings.HasPrefix(cfg.name, "doh/")
+		if i > 0 && isDoH != doh {
+			return errors.New("doh/ steps test URLs and the other steps test IP addresses; they cannot be in one chain")
+		}
+		doh = isDoH
+		steps = append(steps, step)
+	}
+	if len(steps) == 0 {
+		return errors.New("at least one --step is needed")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	targets, err := loadInput(doh)
+	if err != nil {
+		return err
+	}
+	if err := prepareOutput(); err != nil {
+		return err
+	}
+	ctx, stop := scanContext()
 	defer stop()
 
-	report := scanner.RunChainCtx(ctx, ips, workers, steps, newProgressFactory())
-
-	if ctx.Err() != nil {
-		fmt.Fprintf(os.Stderr, "\n⚠ Interrupted — saving partial results to %s\n", outputFile)
+	report := scanner.RunChain(ctx, targets, workers, steps, newProgressFactory(), os.Stderr)
+	if report.Interrupted {
+		fmt.Fprintf(os.Stderr, "\n⚠ Interrupted: %d resolvers passed some steps but were not tested to the end\n", len(report.Partial))
+		if len(report.Passed)+len(report.Failed)+len(report.Partial) == 0 {
+			return errInterrupted
+		}
 	}
-
-	return scanner.WriteChainReport(report, outputFile)
+	if err := scanner.WriteChainReport(report, outputFile); err != nil {
+		return fmt.Errorf("saving the results: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "\n  chain: %d passed | %d failed\n", len(report.Passed), len(report.Failed))
+	note("results saved to %s", outputFile)
+	for _, s := range report.Steps {
+		if s.Passed == 0 && s.Tested > 0 {
+			if diag := scanner.Diagnostic(s.Name); diag != "" {
+				note("%s, first failure: %s", s.Name, diag)
+			}
+		}
+	}
+	return nil
 }

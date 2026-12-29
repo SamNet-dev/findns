@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"embed"
 	"fmt"
+	"math"
 	"math/big"
 	"math/rand"
 	"net"
@@ -75,9 +76,9 @@ func countUsable(ipNet *net.IPNet) int {
 	if ones == 31 {
 		return 2
 	}
-	// 2^(32-ones) - 2  (subtract network + broadcast)
-	total := 1 << (32 - ones)
-	return total - 2
+	// 2^(32-ones) - 2  (subtract network + broadcast), or as much as an int
+	// can hold on a 32-bit system
+	return int(min(int64(1)<<(32-ones)-2, math.MaxInt))
 }
 
 // TotalUsableIPs returns the total number of usable IPs across all CIDRs.
@@ -88,7 +89,11 @@ func TotalUsableIPs(cidrs []string) (int, error) {
 		if err != nil {
 			return 0, fmt.Errorf("invalid CIDR %q: %w", cidr, err)
 		}
-		total += countUsable(ipNet)
+		n := countUsable(ipNet)
+		if n > math.MaxInt-total {
+			return math.MaxInt, nil // more than a 32-bit int can hold
+		}
+		total += n
 	}
 	return total, nil
 }
@@ -160,8 +165,8 @@ func ExpandCIDRsSampled(cidrs []string, samplePer int) ([]string, error) {
 func ExpandCIDRsBatch(cidrs []string, offset, batchSize int) (ips []string, total int, err error) {
 	// First pass: calculate total and find which CIDRs we need
 	type cidrInfo struct {
-		ipNet      *net.IPNet
-		startIdx   int // global index of first IP in this CIDR
+		ipNet       *net.IPNet
+		startIdx    int // global index of first IP in this CIDR
 		usableCount int
 	}
 	var infos []cidrInfo
@@ -179,7 +184,10 @@ func ExpandCIDRsBatch(cidrs []string, offset, batchSize int) (ips []string, tota
 		pos += n
 	}
 	total = pos
-	end := offset + batchSize
+	end := total
+	if batchSize < total-offset {
+		end = offset + batchSize
+	}
 
 	// Second pass: only expand CIDRs that overlap with [offset, end)
 	for _, info := range infos {

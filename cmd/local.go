@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -100,6 +101,13 @@ func runLocal(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("--output / -o is required (use --list-ranges to just view ranges)")
 	}
 
+	if samplePer < 0 || batchSize < 0 || offset < 0 {
+		return errors.New("--sample, --batch and --offset must not be negative")
+	}
+	if discover && offset > 0 && batchSize == 0 {
+		return errors.New("--offset only works together with --batch")
+	}
+
 	var ips []string
 	var err error
 
@@ -118,15 +126,11 @@ func runLocal(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Write output
-	f, err := os.Create(output)
-	if err != nil {
-		return err
+	if len(ips) == 0 {
+		return errors.New("nothing to export: --offset is past the last IP")
 	}
-	defer f.Close()
-
-	for _, ip := range ips {
-		fmt.Fprintln(f, ip)
+	if err := writeLines(output, ips); err != nil {
+		return err
 	}
 
 	fmt.Fprintf(os.Stderr, "wrote %s IPs to %s\n", formatNum(len(ips)), output)
@@ -180,8 +184,7 @@ func runDiscover(cmd *cobra.Command, samplePer int, full bool, batchSize, offset
 			formatNum(offset+1), formatNum(offset+len(ips)), formatNum(totalIPs))
 		fmt.Fprintf(os.Stderr, "  IPs in batch: %s\n", formatNum(len(ips)))
 		fmt.Fprintf(os.Stderr, "\n")
-		nextOffset := offset + batchSize
-		if nextOffset < totalIPs {
+		if nextOffset := offset + len(ips); nextOffset < totalIPs {
 			fmt.Fprintf(os.Stderr, "  next batch command:\n")
 			fmt.Fprintf(os.Stderr, "    findns local -o <next-file>.txt --discover --batch %d --offset %d\n", batchSize, nextOffset)
 			fmt.Fprintf(os.Stderr, "  remaining: %s IPs\n", formatNum(totalIPs-nextOffset))

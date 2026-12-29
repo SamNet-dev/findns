@@ -3,10 +3,10 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
-	"github.com/SamNet-dev/findns/internal/binutil"
 	"github.com/SamNet-dev/findns/internal/scanner"
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -20,339 +20,213 @@ type stepProgress struct {
 	finished bool
 }
 
-func (m Model) startScan() tea.Cmd {
-	return func() tea.Msg {
-		progressCh := make(chan progressMsg, 200)
-		doneCh := make(chan scanDoneMsg, 1)
-		return scanStartedMsg{progressCh: progressCh, doneCh: doneCh}
+// scanHandle is a scan that runs in the background.
+type scanHandle struct {
+	cancel   context.CancelFunc
+	progress chan progressMsg
+	finished chan struct{} // closed when the results are saved and outcome is set
+	outcome  scanDoneMsg
+	path     string
+}
+
+// printOutcome tells the user what became of a scan that ended with the TUI.
+func (h *scanHandle) printOutcome() {
+	switch o := h.outcome; {
+	case o.err != nil:
+		fmt.Fprintln(os.Stderr, "findns:", o.err)
+	case o.saveErr != nil:
+		fmt.Fprintln(os.Stderr, "findns: failed to save results:", o.saveErr)
+	case o.saved:
+		fmt.Fprintf(os.Stderr, "Scan stopped. Results so far are in %s (%d passed).\n", h.path, len(o.report.Passed))
+	default:
+		fmt.Fprintln(os.Stderr, "Scan stopped before any resolver was tested. Nothing was saved.")
 	}
 }
 
-func buildSteps(cfg ScanConfig) ([]scanner.Step, error) {
-	dur := time.Duration(cfg.Timeout) * time.Second
-	e2eTimeout := cfg.E2ETimeout
-	if e2eTimeout <= 0 {
-		e2eTimeout = 30
-	}
-	e2eDur := time.Duration(e2eTimeout) * time.Second
-	var steps []scanner.Step
-
-	// Pre-flight: find e2e binaries if needed
-	var dnsttBin, slipstreamBin string
-	needE2E := cfg.Pubkey != "" || cfg.Cert != ""
-	if cfg.Pubkey != "" {
-		bin, err := binutil.Find("dnstt-client")
-		if err != nil {
-			return nil, fmt.Errorf("pubkey requires dnstt-client in PATH")
-		}
-		dnsttBin = bin
-	}
-	if cfg.Cert != "" {
-		bin, err := binutil.Find("slipstream-client")
-		if err != nil {
-			return nil, fmt.Errorf("cert requires slipstream-client in PATH")
-		}
-		slipstreamBin = bin
-	}
-	var ports chan int
-	if needE2E {
-		ports = scanner.PortPool(30000, cfg.Workers)
+func launch(m Model, cfg Config, pipeline scanner.Pipeline, ipList string) (Model, tea.Cmd) {
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &scanHandle{
+		cancel:   cancel,
+		progress: make(chan progressMsg, 200),
+		finished: make(chan struct{}),
+		path:     cfg.OutputFile,
 	}
 
-	if cfg.DoH {
-		// When domain is set, skip basic resolve (A record for google.com) —
-		// tunnel domains have no A record. Go straight to resolve/tunnel.
-		if cfg.Domain == "" {
-			steps = append(steps, scanner.Step{
-				Name: "doh/resolve", Timeout: dur,
-				Check: scanner.DoHResolveCheck("google.com", cfg.Count), SortBy: "resolve_ms",
-			})
-		}
-		if cfg.Domain != "" {
-			steps = append(steps, scanner.Step{
-				Name: "doh/resolve/tunnel", Timeout: dur,
-				Check: scanner.DoHTunnelCheck(cfg.Domain, cfg.Count), SortBy: "resolve_ms",
-			})
-		}
-		if cfg.Domain != "" && cfg.Pubkey != "" {
-			steps = append(steps, scanner.Step{
-				Name: "doh/e2e", Timeout: e2eDur,
-				Check: scanner.DoHDnsttCheckBin(dnsttBin, cfg.Domain, cfg.Pubkey, ports), SortBy: "e2e_ms",
-			})
-		}
-	} else {
-		if !cfg.SkipPing {
-			steps = append(steps, scanner.Step{
-				Name: "ping", Timeout: dur,
-				Check: scanner.PingCheck(cfg.Count), SortBy: "ping_ms",
-			})
-		}
-		if cfg.Domain == "" {
-			steps = append(steps, scanner.Step{
-				Name: "resolve", Timeout: dur,
-				Check: scanner.ResolveCheck("google.com", cfg.Count), SortBy: "resolve_ms",
-			})
-		}
-		if !cfg.SkipNXDomain {
-			steps = append(steps, scanner.Step{
-				Name: "nxdomain", Timeout: dur,
-				Check: scanner.NXDomainCheck(cfg.Count), SortBy: "hijack",
-			})
-		}
-		if cfg.Domain != "" {
-			if cfg.EDNS {
-				steps = append(steps, scanner.Step{
-					Name: "edns", Timeout: dur,
-					Check: scanner.EDNSCheck(cfg.Domain, cfg.Count), SortBy: "edns_max",
-				})
-			}
-			steps = append(steps, scanner.Step{
-				Name: "resolve/tunnel", Timeout: dur,
-				Check: scanner.TunnelCheck(cfg.Domain, cfg.Count), SortBy: "resolve_ms",
-			})
-		}
-		if cfg.Domain != "" && cfg.Pubkey != "" {
-			// E2E tunnel test: verify dnstt Noise handshake completes through
-			// each resolver. The SOCKS port only opens after the cryptographic
-			// handshake succeeds through the DNS tunnel — proving the resolver
-			// carries tunnel traffic bidirectionally. Fast (~2-5s per resolver).
-			steps = append(steps, scanner.Step{
-				Name: "e2e/dnstt", Timeout: e2eDur,
-				Check: scanner.DnsttCheckBin(dnsttBin, cfg.Domain, cfg.Pubkey, ports), SortBy: "socks_ms",
-			})
-		}
-		if cfg.Domain != "" && cfg.Cert != "" {
-			steps = append(steps, scanner.Step{
-				Name: "e2e/slipstream", Timeout: e2eDur,
-				Check: scanner.SlipstreamCheckBin(slipstreamBin, cfg.Domain, cfg.Cert, ports), SortBy: "e2e_ms",
-			})
-		}
+	m.steps = make([]stepProgress, len(pipeline.Steps))
+	for i, s := range pipeline.Steps {
+		m.steps[i].name = s.Name
 	}
-	return steps, nil
+	if len(m.steps) > 0 {
+		m.steps[0].total = len(m.ips)
+	}
+	m.screen = screenRunning
+	m.cursor, m.scroll = 0, 0
+	m.scan = h
+	m.scanStart = time.Now()
+	m.cancelling, m.quitting = false, false
+	m.report, m.saved = scanner.ChainReport{}, false
+	m.output = cfg.OutputFile
+	m.notes = pipeline.Notes
+
+	scanner.ResetDiagnostics()
+	go h.run(ctx, m.ips, cfg, pipeline.Steps, ipList)
+	return m, tea.Batch(next(h), tick(h))
 }
 
-func launchScan(ctx context.Context, ips []string, cfg ScanConfig, steps []scanner.Step, progressCh chan progressMsg, doneCh chan scanDoneMsg) {
-	// Apply EDNS buffer size before scanning
-	if cfg.EDNSSize > 0 {
-		scanner.EDNSBufSize = uint16(cfg.EDNSSize)
-	}
-	// Apply query size cap (dnstt-client MTU)
-	scanner.DnsttMTU = cfg.QuerySize
-
-	if len(steps) == 0 {
-		doneCh <- scanDoneMsg{err: fmt.Errorf("no scan steps configured")}
-		close(progressCh)
-		return
-	}
-
-	stepIdx := 0
-	factory := func(stepName string) scanner.ProgressFunc {
-		idx := stepIdx
-		stepIdx++
-		return func(done, total, passed, failed int) {
-			select {
-			case progressCh <- progressMsg{
-				stepIndex: idx,
-				done:      done,
-				total:     total,
-				passed:    passed,
-				failed:    failed,
-			}:
-			default:
-				// Drop update if buffer full — avoids blocking the scanner
-			}
+func (h *scanHandle) run(ctx context.Context, ips []string, cfg Config, steps []scanner.Step, ipList string) {
+	defer close(h.finished)
+	defer close(h.progress)
+	defer h.cancel()
+	defer func() {
+		if r := recover(); r != nil {
+			h.outcome = scanDoneMsg{scan: h, err: fmt.Errorf("the scan crashed: %v", r)}
 		}
-	}
-
-	go func() {
-		defer close(progressCh)
-		defer func() {
-			if r := recover(); r != nil {
-				doneCh <- scanDoneMsg{err: fmt.Errorf("scan panicked: %v", r)}
-			}
-		}()
-		start := time.Now()
-		report := scanner.RunChainQuietCtx(ctx, ips, cfg.Workers, steps, factory)
-		elapsed := time.Since(start)
-		var writeErr error
-		if cfg.OutputFile != "" {
-			writeErr = scanner.WriteChainReport(report, cfg.OutputFile)
-			// Also write plain IP list alongside JSON
-			if writeErr == nil && len(report.Passed) > 0 {
-				ipFile := strings.TrimSuffix(cfg.OutputFile, ".json") + "_ips.txt"
-				_ = scanner.WriteIPList(report.Passed, ipFile)
-			}
-		}
-		doneCh <- scanDoneMsg{report: report, elapsed: elapsed, writeErr: writeErr}
 	}()
-}
 
-func waitForProgress(ch chan progressMsg) tea.Cmd {
-	return func() tea.Msg {
-		msg, ok := <-ch
-		if !ok {
-			return nil
+	index := -1
+	factory := func(string) scanner.ProgressFunc {
+		index++
+		i := index
+		return func(done, total, passed, failed int) {
+			msg := progressMsg{scan: h, stepIndex: i, done: done, total: total, passed: passed, failed: failed}
+			if done == total { // the last update of a step must arrive
+				select {
+				case h.progress <- msg:
+				case <-ctx.Done():
+				}
+				return
+			}
+			select {
+			case h.progress <- msg:
+			default: // the screen is behind; it does not need every update
+			}
 		}
-		return msg
+	}
+
+	start := time.Now()
+	report := scanner.RunChain(ctx, ips, cfg.Workers, steps, factory, nil)
+	report.Domain = cfg.Domain
+	out := scanDoneMsg{scan: h, report: report, elapsed: time.Since(start)}
+	// After a cancel at the very start there is nothing worth replacing the
+	// results of an earlier scan with.
+	if len(report.Steps) > 0 && report.Steps[0].Tested > 0 {
+		out.saveErr = scanner.SaveScan(report, cfg.OutputFile, ipList)
+		out.saved = out.saveErr == nil
+	}
+	h.outcome = out
+}
+
+// next waits for the next progress update, and after the last one for the outcome.
+func next(h *scanHandle) tea.Cmd {
+	return func() tea.Msg {
+		if msg, ok := <-h.progress; ok {
+			return msg
+		}
+		<-h.finished
+		return h.outcome
 	}
 }
 
-func waitForDone(ch chan scanDoneMsg) tea.Cmd {
-	return func() tea.Msg {
-		return <-ch
-	}
+func tick(h *scanHandle) tea.Cmd {
+	return tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg { return tickMsg{h} })
 }
 
 func updateRunning(m Model, msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case scanStartedMsg:
-		m.progressCh = msg.progressCh
-		m.doneCh = msg.doneCh
-		m.scanStart = time.Now()
-
-		steps, err := buildSteps(m.config)
-		if err != nil {
-			m.err = err
-			m.screen = screenConfig
+	case progressMsg:
+		if msg.scan != m.scan {
 			return m, nil
 		}
-		m.steps = make([]stepProgress, len(steps))
-		for i, s := range steps {
-			m.steps[i] = stepProgress{name: s.Name}
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		m.scanCancel = cancel
-
-		scanner.ResetE2EDiagnostic()
-		launchScan(ctx, m.ips, m.config, steps, msg.progressCh, msg.doneCh)
-
-		return m, tea.Batch(
-			waitForProgress(msg.progressCh),
-			waitForDone(msg.doneCh),
-			tickCmd(),
-		)
-
-	case progressMsg:
 		if msg.stepIndex < len(m.steps) {
-			m.steps[msg.stepIndex].done = msg.done
-			m.steps[msg.stepIndex].total = msg.total
-			m.steps[msg.stepIndex].passed = msg.passed
-			m.steps[msg.stepIndex].failed = msg.failed
-			if msg.done == msg.total && msg.total > 0 {
-				m.steps[msg.stepIndex].finished = true
+			steps := append([]stepProgress{}, m.steps...)
+			for i := range steps[:msg.stepIndex] {
+				steps[i].finished = true
 			}
+			s := &steps[msg.stepIndex]
+			s.done, s.total, s.passed, s.failed = msg.done, msg.total, msg.passed, msg.failed
+			s.finished = msg.done == msg.total
+			m.steps = steps
 		}
-		return m, waitForProgress(m.progressCh)
+		return m, next(m.scan)
 
 	case scanDoneMsg:
-		m.report = msg.report
-		m.totalTime = msg.elapsed
-		if msg.err != nil {
-			m.err = msg.err
+		if msg.scan != m.scan {
+			return m, nil
 		}
-		if msg.writeErr != nil {
-			if m.err != nil {
-				m.err = fmt.Errorf("%v; also failed to save results: %v", m.err, msg.writeErr)
-			} else {
-				m.err = fmt.Errorf("failed to save results: %w", msg.writeErr)
-			}
+		m.report, m.elapsed, m.saved = msg.report, msg.elapsed, msg.saved
+		m.err = msg.err
+		if msg.saveErr != nil {
+			m.err = fmt.Errorf("failed to save results: %w", msg.saveErr)
 		}
 		m.screen = screenResults
-		m.cursor = 0
 		m.scroll = 0
+		if m.quitting {
+			return m, tea.Quit
+		}
 		return m, nil
 
 	case tickMsg:
-		return m, tickCmd()
+		if msg.scan != m.scan {
+			return m, nil
+		}
+		return m, tick(m.scan)
 
 	case tea.KeyMsg:
-		if msg.String() == "ctrl+c" {
-			if m.scanCancel != nil {
-				m.scanCancel()
+		switch msg.String() {
+		case "ctrl+c":
+			if m.quitting {
+				return m, tea.Quit // Run still stops the tunnel clients
 			}
-			return m, tea.Quit
+			m.quitting = true
+		case "q", "esc":
+		default:
+			return m, nil
 		}
-		if msg.String() == "q" {
-			if m.scanCancel != nil && !m.cancelling {
-				m.scanCancel()
-				m.cancelling = true
-			}
-		}
+		m.cancelling = true
+		m.scan.cancel()
 	}
 	return m, nil
 }
 
-type tickMsg time.Time
-
-func tickCmd() tea.Cmd {
-	return tea.Tick(500*time.Millisecond, func(t time.Time) tea.Msg {
-		return tickMsg(t)
-	})
-}
-
 func viewRunning(m Model) string {
-	var b strings.Builder
-
-	elapsed := time.Since(m.scanStart).Truncate(time.Second)
-
-	b.WriteString("\n")
+	title := titleStyle.Render("  Scanning...")
 	if m.cancelling {
-		b.WriteString(yellowStyle.Render("  Cancelling..."))
-	} else {
-		b.WriteString(titleStyle.Render("  Scanning..."))
+		title = yellowStyle.Render("  Cancelling...")
 	}
-	b.WriteString("  ")
-	b.WriteString(dimStyle.Render(elapsed.String()))
-	b.WriteString("\n\n")
+	top := []string{"", title + "  " + dimStyle.Render(time.Since(m.scanStart).Truncate(time.Second).String())}
+	top = append(append(top, m.noteLines()...), "")
 
-	for _, step := range m.steps {
+	var body []string
+	focus := 0
+	for i, step := range m.steps {
 		icon := dimStyle.Render("○")
-		if step.finished {
-			if step.passed > 0 {
-				icon = greenStyle.Render("✔")
-			} else {
-				icon = redStyle.Render("✘")
-			}
-		} else if step.total > 0 {
+		switch {
+		case step.finished && step.passed > 0:
+			icon = greenStyle.Render("✔")
+		case step.finished:
+			icon = redStyle.Render("✘")
+		case step.total > 0:
 			icon = yellowStyle.Render("◉")
 		}
-
+		if step.total > 0 {
+			focus = i
+		}
 		pct := 0
 		if step.total > 0 {
 			pct = step.done * 100 / step.total
 		}
-
-		bar := progressBar(pct, 20)
-
-		b.WriteString(fmt.Sprintf("  %s %-18s %s  %d/%d  ",
-			icon, step.name, bar, step.done, step.total))
-		b.WriteString(greenStyle.Render(fmt.Sprintf("%d✔", step.passed)))
-		b.WriteString("  ")
-		b.WriteString(redStyle.Render(fmt.Sprintf("%d✘", step.failed)))
-		b.WriteString("\n")
+		body = append(body, fmt.Sprintf("  %s %-18s %s  %d/%d  %s  %s", icon, step.name, progressBar(pct, 20), step.done, step.total,
+			greenStyle.Render(fmt.Sprintf("%d✔", step.passed)), redStyle.Render(fmt.Sprintf("%d✘", step.failed))))
 	}
 
-	b.WriteString("\n")
+	hint := dimStyle.Render("  q cancel  ctrl+c quit")
 	if m.cancelling {
-		b.WriteString(yellowStyle.Render("  Cancelling... waiting for workers"))
-	} else {
-		b.WriteString(dimStyle.Render("  q cancel  ctrl+c quit"))
+		hint = yellowStyle.Render("  Stopping the running tests and saving what is done...")
 	}
-	b.WriteString("\n")
-
-	return b.String()
+	return m.page(top, body, focus, []string{"", hint})
 }
 
 func progressBar(pct, width int) string {
-	filled := pct * width / 100
-	var b strings.Builder
-	for i := 0; i < width; i++ {
-		if i < filled {
-			b.WriteRune('█')
-		} else {
-			b.WriteRune('░')
-		}
-	}
-	return b.String()
+	filled := min(max(pct*width/100, 0), width)
+	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
 }

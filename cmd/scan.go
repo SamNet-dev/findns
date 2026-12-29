@@ -1,10 +1,11 @@
 package main
 
 import (
-	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
-	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -14,16 +15,23 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const (
-	colorReset  = "\033[0m"
-	colorGreen  = "\033[32m"
-	colorRed    = "\033[31m"
+// The colors of the scan report. They are empty if the output is not a terminal
+// or if NO_COLOR is set (https://no-color.org).
+var colorReset, colorGreen, colorRed, colorYellow, colorCyan, colorBold, colorDim, colorWhite string
+
+func init() {
+	if !isTTY() || os.Getenv("NO_COLOR") != "" {
+		return
+	}
+	colorReset = "\033[0m"
+	colorGreen = "\033[32m"
+	colorRed = "\033[31m"
 	colorYellow = "\033[33m"
-	colorCyan   = "\033[36m"
-	colorBold   = "\033[1m"
-	colorDim    = "\033[2m"
-	colorWhite  = "\033[37m"
-)
+	colorCyan = "\033[36m"
+	colorBold = "\033[1m"
+	colorDim = "\033[2m"
+	colorWhite = "\033[37m"
+}
 
 var stepDescriptions = map[string]string{
 	"ping":               "Testing ICMP reachability of resolvers",
@@ -31,359 +39,241 @@ var stepDescriptions = map[string]string{
 	"nxdomain":           "Detecting DNS hijacking on non-existent domains",
 	"edns":               "Testing EDNS0 support and buffer sizes",
 	"resolve/tunnel":     "Verifying resolvers forward queries to your tunnel domain",
-	"e2e/dnstt":          "End-to-end DNSTT tunnel test (Noise handshake through resolver)",
-	"e2e/slipstream":     "Full tunnel connectivity test via Slipstream",
+	"e2e/dnstt":          "Opening a real DNSTT tunnel through each resolver",
+	"e2e/vaydns":         "Opening a real VayDNS tunnel through each resolver",
+	"e2e/slipstream":     "Opening a real Slipstream tunnel through each resolver",
 	"doh/resolve":        "Checking DoH resolver connectivity",
 	"doh/resolve/tunnel": "Verifying DoH resolvers forward to your tunnel domain",
-	"doh/e2e":            "Full DoH tunnel connectivity test via DNSTT",
+	"doh/e2e":            "Opening a real DNSTT tunnel through each DoH resolver",
+	"doh/e2e/vaydns":     "Opening a real VayDNS tunnel through each DoH resolver",
 }
 
 var scanCmd = &cobra.Command{
 	Use:   "scan",
-	Short: "Full scan pipeline: ping -> resolve -> nxdomain -> tunnel -> e2e (use --edns to add EDNS check)",
+	Short: "Full scan: ping, hijack, tunnel and e2e checks in one run",
 	Long: `Run a complete resolver scan with all checks in sequence.
 This is the recommended way to find working resolvers for DNS tunneling.
 
-For UDP resolvers:
-  scanner scan -i resolvers.txt -o results.json --domain t.example.com
-
-With e2e DNSTT test:
-  scanner scan -i resolvers.txt -o results.json --domain t.example.com --pubkey <key>
-
-For DoH resolvers:
-  scanner scan -i doh-resolvers.txt -o results.json --domain t.example.com --doh`,
+Steps with --domain:     ping -> nxdomain -> [edns] -> resolve/tunnel -> [e2e]
+Steps without --domain:  ping -> resolve -> nxdomain
+Steps with --doh:        doh/resolve/tunnel -> [doh/e2e]`,
+	Example: `  findns scan --domain t.example.com
+  findns scan -i resolvers.txt -o results.json --domain t.example.com --pubkey <key>
+  findns scan -i doh-resolvers.txt --domain t.example.com --doh`,
 	RunE: runScan,
 }
 
 func init() {
-	scanCmd.Flags().String("domain", "", "tunnel domain (required for tunnel/edns/e2e steps)")
-	scanCmd.Flags().String("pubkey", "", "DNSTT public key (enables e2e test)")
-	scanCmd.Flags().String("cert", "", "Slipstream cert path (enables slipstream e2e test)")
-	scanCmd.Flags().Bool("doh", false, "scan DoH resolvers instead of UDP")
-	scanCmd.Flags().Bool("skip-ping", false, "skip ICMP ping step")
-	scanCmd.Flags().Bool("skip-nxdomain", false, "skip NXDOMAIN hijack check")
-	scanCmd.Flags().Bool("edns", false, "include EDNS payload size check (filters resolvers that don't support EDNS)")
-	scanCmd.Flags().Int("edns-size", 1232, "EDNS0 UDP payload size in bytes (default 1232, lower if fragmented)")
-	scanCmd.Flags().Int("query-size", 50, "cap dnstt-client upstream query size in bytes (default 50, use 0 for max)")
-	scanCmd.Flags().StringSlice("cidr", nil, "CIDR range(s) to scan (e.g. --cidr 5.52.0.0/16)")
-	scanCmd.Flags().String("cidr-file", "", "text file with one CIDR range per line to scan")
-	scanCmd.Flags().String("output-ips", "", "write plain IP list (one per line) to this file")
-	scanCmd.Flags().Int("top", 10, "number of top results to display")
-	scanCmd.Flags().Int("batch", 0, "scan N resolvers at a time, saving after each batch (0 = all at once)")
-	scanCmd.Flags().Bool("resume", false, "skip IPs already in the output file (resume a previous scan)")
+	f := scanCmd.Flags()
+	f.String("domain", "", "tunnel domain (needed for the tunnel, edns and e2e steps)")
+	f.String("pubkey", "", "DNSTT public key (enables the e2e test)")
+	f.Bool("vaydns", false, "run the e2e test with vaydns-client instead of dnstt-client")
+	f.String("cert", "", "Slipstream certificate (enables the Slipstream e2e test)")
+	f.Bool("doh", false, "scan DoH resolvers instead of UDP")
+	f.Bool("skip-ping", false, "skip ICMP ping step")
+	f.Bool("skip-nxdomain", false, "skip NXDOMAIN hijack check")
+	f.Bool("edns", false, "add the EDNS check (drops resolvers that do not support EDNS)")
+	f.Int("edns-size", defaults.EDNSSize, "EDNS0 buffer size in bytes, lower it if replies are fragmented")
+	f.Int("query-size", defaults.QuerySize, "cap the size of the dnstt-client queries, in bytes (0 = no cap)")
+	f.StringSlice("cidr", nil, "CIDR range(s) to scan (e.g. --cidr 5.52.0.0/16)")
+	f.String("cidr-file", "", "text file with one CIDR range per line to scan")
+	f.String("output-ips", "", "file for the plain list of passed IPs (default: <output>_ips.txt)")
+	f.Int("top", 10, "number of top results to display")
+	f.Int("batch", 0, "scan N resolvers at a time, saving after each batch (0 = all at once)")
+	f.Bool("resume", false, "continue an earlier scan: skip the IPs that are already in the output file")
 	rootCmd.AddCommand(scanCmd)
 }
 
-func runScan(cmd *cobra.Command, args []string) error {
-	domain, _ := cmd.Flags().GetString("domain")
-	pubkey, _ := cmd.Flags().GetString("pubkey")
-	certPath, _ := cmd.Flags().GetString("cert")
-	dohMode, _ := cmd.Flags().GetBool("doh")
-	skipPing, _ := cmd.Flags().GetBool("skip-ping")
-	skipNXD, _ := cmd.Flags().GetBool("skip-nxdomain")
-	ednsMode, _ := cmd.Flags().GetBool("edns")
-	topN, _ := cmd.Flags().GetInt("top")
-	outputIPs, _ := cmd.Flags().GetString("output-ips")
-	batchSize, _ := cmd.Flags().GetInt("batch")
-	resume, _ := cmd.Flags().GetBool("resume")
+func scanOptions(cmd *cobra.Command) scanner.Options {
+	f := cmd.Flags()
+	o := scanner.Options{Workers: workers, Timeout: timeout, Count: count, E2ETimeout: e2eTimeout}
+	o.Domain, _ = f.GetString("domain")
+	o.Pubkey, _ = f.GetString("pubkey")
+	o.Vaydns, _ = f.GetBool("vaydns")
+	o.Cert, _ = f.GetString("cert")
+	o.DoH, _ = f.GetBool("doh")
+	o.SkipPing, _ = f.GetBool("skip-ping")
+	o.SkipNXDomain, _ = f.GetBool("skip-nxdomain")
+	o.EDNS, _ = f.GetBool("edns")
+	o.EDNSSize, _ = f.GetInt("edns-size")
+	o.QuerySize, _ = f.GetInt("query-size")
+	return o
+}
 
-	ednsSize, _ := cmd.Flags().GetInt("edns-size")
-	querySize, _ := cmd.Flags().GetInt("query-size")
-	cidrRanges, _ := cmd.Flags().GetStringSlice("cidr")
-	cidrFile, _ := cmd.Flags().GetString("cidr-file")
+// maxCIDRExpand limits --cidr, which is expanded in memory.
+const maxCIDRExpand = 1_000_000
 
-	// Load additional CIDRs from file if provided
-	if cidrFile != "" {
-		raw, err := os.ReadFile(cidrFile)
+func loadCIDRs(ranges []string, file string) ([]string, error) {
+	if file != "" {
+		in, err := scanner.ReadText(file)
 		if err != nil {
-			return fmt.Errorf("reading --cidr-file %q: %w", cidrFile, err)
+			return nil, fmt.Errorf("reading --cidr-file: %w", err)
 		}
-		for _, line := range strings.Split(string(raw), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
+		for _, line := range strings.Split(string(in), "\n") {
+			line, _, _ = strings.Cut(line, "#")
+			if line = strings.TrimSpace(line); line != "" {
+				ranges = append(ranges, line)
 			}
-			cidrRanges = append(cidrRanges, line)
 		}
 	}
-
-	// Apply query size (dnstt-client MTU); 0 = use max
-	if querySize < 0 {
-		return fmt.Errorf("--query-size must be >= 0 (got %d)", querySize)
+	for i, r := range ranges {
+		if ip := net.ParseIP(r); ip != nil && ip.To4() != nil {
+			ranges[i] = r + "/32"
+		}
 	}
-	scanner.DnsttMTU = querySize
-
-	// Apply EDNS buffer size
-	if ednsSize > 0 && ednsSize <= 65535 {
-		scanner.EDNSBufSize = uint16(ednsSize)
-	} else if ednsSize > 65535 {
-		return fmt.Errorf("--edns-size must be <= 65535 (got %d)", ednsSize)
+	total, err := data.TotalUsableIPs(ranges)
+	if err != nil {
+		return nil, err
 	}
+	if total > maxCIDRExpand {
+		return nil, fmt.Errorf("the ranges have %d IPs (max %d); use 'findns local --discover' for large ranges", total, maxCIDRExpand)
+	}
+	expanded, err := data.ExpandCIDRsSampled(ranges, 0) // 0 = all IPs
+	if err != nil {
+		return nil, err
+	}
+	if len(expanded) == 0 {
+		return nil, errors.New("the CIDR ranges have no usable IPv4 addresses")
+	}
+	for _, r := range ranges {
+		if strings.Contains(r, ":") {
+			note("skipping %s: IPv6 ranges are not supported here", r)
+		}
+	}
+	seen := make(map[string]bool, len(expanded))
+	unique := expanded[:0]
+	for _, ip := range expanded {
+		if !seen[ip] {
+			seen[ip] = true
+			unique = append(unique, ip)
+		}
+	}
+	note("expanded %d range(s) to %d IPs", len(ranges), len(unique))
+	return unique, nil
+}
 
-	if outputFile == "" {
-		outputFile = "results.json"
-		fmt.Fprintf(os.Stderr, "  no -o flag — results will be saved to %s\n", outputFile)
+func runScan(cmd *cobra.Command, args []string) error {
+	f := cmd.Flags()
+	opts := scanOptions(cmd)
+	topN, _ := f.GetInt("top")
+	outputIPs, _ := f.GetString("output-ips")
+	batchSize, _ := f.GetInt("batch")
+	resume, _ := f.GetBool("resume")
+	cidrs, _ := f.GetStringSlice("cidr")
+	cidrFile, _ := f.GetString("cidr-file")
+
+	if topN < 0 || batchSize < 0 {
+		return errors.New("--top and --batch must not be negative")
+	}
+	pipeline, err := opts.Build()
+	if err != nil {
+		return err
+	}
+	steps := pipeline.Steps
+	if len(steps) == 0 {
+		return errors.New("no scan steps left: do not skip all of them")
 	}
 
 	var ips []string
-	if len(cidrRanges) > 0 {
+	if f.Changed("cidr") || f.Changed("cidr-file") {
 		if inputFile != "" {
-			fmt.Fprintf(os.Stderr, "  warning: --cidr overrides -i flag — ignoring %s\n", inputFile)
+			return errors.New("use either -i or --cidr / --cidr-file, not both")
 		}
-		// Check total size before expanding to prevent OOM on huge ranges
-		totalUsable, err := data.TotalUsableIPs(cidrRanges)
-		if err != nil {
-			return fmt.Errorf("expanding CIDR ranges: %w", err)
+		if opts.DoH {
+			return errors.New("--cidr gives IP addresses, but --doh needs URLs")
 		}
-		const maxCIDRExpand = 1_000_000
-		if totalUsable > maxCIDRExpand {
-			return fmt.Errorf("--cidr expands to %d IPs (max %d) — use 'findns local --discover' for large ranges", totalUsable, maxCIDRExpand)
-		}
-		expanded, err := data.ExpandCIDRsSampled(cidrRanges, 0) // 0 = all IPs
-		if err != nil {
-			return fmt.Errorf("expanding CIDR ranges: %w", err)
-		}
-		if len(expanded) == 0 {
-			return fmt.Errorf("CIDR range(s) produced no usable IPs")
-		}
-		src := "--cidr"
-		if cidrFile != "" {
-			src = "--cidr-file"
-		}
-		fmt.Fprintf(os.Stderr, "  %s: expanded %d range(s) to %d IPs\n", src, len(cidrRanges), len(expanded))
-		ips = expanded
+		ips, err = loadCIDRs(cidrs, cidrFile)
 	} else {
-		var err error
-		ips, err = loadInput()
-		if err != nil {
-			return err
-		}
+		ips, err = loadInput(opts.DoH)
+	}
+	if err != nil {
+		return err
 	}
 
-	// Pre-flight: verify required binaries before wasting time scanning
-	var dnsttBin, slipstreamBin string
-	if pubkey != "" {
-		bin, err := findBinary("dnstt-client")
-		if err != nil {
-			return fmt.Errorf("--pubkey requires dnstt-client: %w", err)
-		}
-		dnsttBin = bin
+	if err := prepareOutput(); err != nil {
+		return err
 	}
-	if certPath != "" {
-		bin, err := findBinary("slipstream-client")
-		if err != nil {
-			return fmt.Errorf("--cert requires slipstream-client: %w", err)
-		}
-		slipstreamBin = bin
+	if outputIPs == "" {
+		outputIPs = scanner.DefaultIPListPath(outputFile)
 	}
-	dur := time.Duration(timeout) * time.Second
-	needE2E := pubkey != "" || certPath != ""
-	var ports chan int
-	if needE2E {
-		ports = scanner.PortPool(30000, workers)
+	if scanner.SameFile(outputIPs, outputFile) {
+		return errors.New("--output-ips and -o must be different files")
+	}
+	if err := errors.Join(
+		checkNotInput(outputIPs, inputFile),
+		checkNotInput(outputIPs, cidrFile),
+		checkNotInput(outputFile, cidrFile),
+	); err != nil {
+		return err
+	}
+	if err := scanner.CheckWritable(outputIPs); err != nil {
+		return fmt.Errorf("cannot write the IP list: %w", err)
 	}
 
-	var steps []scanner.Step
-
-	if dohMode {
-		// When domain is set, skip basic resolve (A record test for google.com) —
-		// tunnel domains have no A record. Go straight to resolve/tunnel which
-		// tests random subdomain TXT forwarding (the actual tunnel mechanism).
-		if domain == "" {
-			steps = append(steps, scanner.Step{
-				Name: "doh/resolve", Timeout: dur,
-				Check: scanner.DoHResolveCheck("google.com", count), SortBy: "resolve_ms",
-			})
-		}
-		if domain != "" {
-			steps = append(steps, scanner.Step{
-				Name: "doh/resolve/tunnel", Timeout: dur,
-				Check: scanner.DoHTunnelCheck(domain, count), SortBy: "resolve_ms",
-			})
-		}
-		if domain != "" && pubkey != "" {
-			steps = append(steps, scanner.Step{
-				Name: "doh/e2e", Timeout: time.Duration(e2eTimeout) * time.Second,
-				Check: scanner.DoHDnsttCheckBin(dnsttBin, domain, pubkey, ports), SortBy: "e2e_ms",
-			})
-		}
-	} else {
-		if !skipPing {
-			steps = append(steps, scanner.Step{
-				Name: "ping", Timeout: dur,
-				Check: scanner.PingCheck(count), SortBy: "ping_ms",
-			})
-		}
-		// When domain is set, skip basic resolve (A record for google.com) —
-		// tunnel domains have no A record, so ResolveCheck would falsely
-		// eliminate every resolver. Go straight to resolve/tunnel instead.
-		if domain == "" {
-			steps = append(steps, scanner.Step{
-				Name: "resolve", Timeout: dur,
-				Check: scanner.ResolveCheck("google.com", count), SortBy: "resolve_ms",
-			})
-		}
-		if !skipNXD {
-			steps = append(steps, scanner.Step{
-				Name: "nxdomain", Timeout: dur,
-				Check: scanner.NXDomainCheck(count), SortBy: "hijack",
-			})
-		}
-		if domain != "" {
-			if ednsMode {
-				steps = append(steps, scanner.Step{
-					Name: "edns", Timeout: dur,
-					Check: scanner.EDNSCheck(domain, count), SortBy: "edns_max",
-				})
-			}
-			steps = append(steps, scanner.Step{
-				Name: "resolve/tunnel", Timeout: dur,
-				Check: scanner.TunnelCheck(domain, count), SortBy: "resolve_ms",
-			})
-		}
-		if domain != "" && pubkey != "" {
-			// E2E tunnel test: verify dnstt Noise handshake completes through
-			// each resolver. SOCKS port only opens after the cryptographic
-			// handshake succeeds — proving bidirectional tunnel data flow.
-			steps = append(steps, scanner.Step{
-				Name: "e2e/dnstt", Timeout: time.Duration(e2eTimeout) * time.Second,
-				Check: scanner.DnsttCheckBin(dnsttBin, domain, pubkey, ports), SortBy: "socks_ms",
-			})
-		}
-		if domain != "" && certPath != "" {
-			steps = append(steps, scanner.Step{
-				Name: "e2e/slipstream", Timeout: time.Duration(e2eTimeout) * time.Second,
-				Check: scanner.SlipstreamCheckBin(slipstreamBin, domain, certPath, ports), SortBy: "e2e_ms",
-			})
-		}
-	}
-
-	if len(steps) == 0 {
-		return fmt.Errorf("no scan steps configured")
-	}
-
-	// --resume: load existing results and skip already-scanned IPs
-	var allPassed []scanner.IPRecord
+	total := scanner.ChainReport{Domain: opts.Domain, Pipeline: scanner.StepNames(steps)}
 	if resume {
-		if existing, err := scanner.LoadChainReport(outputFile); err == nil {
-			seen := make(map[string]bool, len(existing.Passed)+len(existing.Failed))
-			for _, r := range existing.Passed {
+		old, found, err := scanner.LoadForResume(outputFile, opts.Domain, steps)
+		if err != nil {
+			return fmt.Errorf("--resume: %w", err)
+		}
+		if found {
+			total.Merge(old)
+			seen := make(map[string]bool)
+			for _, r := range slices.Concat(old.Passed, old.Failed) {
 				seen[r.IP] = true
-				allPassed = append(allPassed, r)
 			}
-			for _, r := range existing.Failed {
-				seen[r.IP] = true
-			}
-			filtered := ips[:0]
-			for _, ip := range ips {
-				if !seen[ip] {
-					filtered = append(filtered, ip)
-				}
-			}
-			skipped := len(ips) - len(filtered)
-			ips = filtered
-			fmt.Fprintf(os.Stderr, "  %s✔ Resume: skipping %d already-scanned IPs, %d remaining%s\n",
-				colorGreen, skipped, len(ips), colorReset)
+			before := len(ips)
+			ips = slices.DeleteFunc(slices.Clone(ips), func(ip string) bool { return seen[ip] })
+			note("%s✔ Resume: skipping %d IPs that are done, %d left%s", colorGreen, before-len(ips), len(ips), colorReset)
 			if len(ips) == 0 {
-				fmt.Fprintf(os.Stderr, "  %s✔ All IPs already scanned%s\n", colorGreen, colorReset)
 				return nil
 			}
 		}
 	}
 
-	if outputIPs == "" {
-		outputIPs = strings.TrimSuffix(outputFile, ".json") + "_ips.txt"
-	}
+	printBanner(len(ips), opts.DoH, opts.Domain, steps)
+	printPreFlight(len(ips), opts.Domain, pipeline)
 
-	// saveResults writes current results to JSON + IP list
-	saveResults := func(report scanner.ChainReport) {
-		// Merge with previously loaded results from --resume
-		merged := report
-		if len(allPassed) > 0 {
-			merged.Passed = append(allPassed, report.Passed...)
-		}
-		scanner.WriteChainReport(merged, outputFile)
-		if len(merged.Passed) > 0 {
-			scanner.WriteIPList(merged.Passed, outputIPs)
-		}
-	}
-
-	printBanner(len(ips), dohMode, domain, steps)
-	printPreFlight(len(ips), domain, dnsttBin, slipstreamBin, steps)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := scanContext()
 	defer stop()
-
-	scanner.ResetE2EDiagnostic()
 	scanStart := time.Now()
 
-	// --batch: split IPs into chunks, save after each batch
-	if batchSize > 0 && len(ips) > batchSize {
-		var combinedReport scanner.ChainReport
-		totalBatches := (len(ips) + batchSize - 1) / batchSize
-		for i := 0; i < len(ips); i += batchSize {
-			if ctx.Err() != nil {
-				break
-			}
-			end := i + batchSize
-			if end > len(ips) {
-				end = len(ips)
-			}
-			batchNum := i/batchSize + 1
-			chunk := ips[i:end]
+	if batchSize == 0 || batchSize > len(ips) {
+		batchSize = len(ips)
+	}
+	batches := slices.Collect(slices.Chunk(ips, batchSize))
+	for i, batch := range batches {
+		if len(batches) > 1 {
 			fmt.Fprintf(os.Stderr, "\n  %s━━━ Batch %d/%d (%d IPs) ━━━%s\n\n",
-				colorCyan, batchNum, totalBatches, len(chunk), colorReset)
-
-			report := scanner.RunChainQuietCtx(ctx, chunk, workers, steps,
-				newScanProgressFactory(len(steps), stepDescriptions))
-
-			// Merge into combined report
-			combinedReport.Passed = append(combinedReport.Passed, report.Passed...)
-			combinedReport.Failed = append(combinedReport.Failed, report.Failed...)
-			if len(combinedReport.Steps) == 0 {
-				combinedReport.Steps = report.Steps
-			} else {
-				for j := range combinedReport.Steps {
-					if j < len(report.Steps) {
-						combinedReport.Steps[j].Tested += report.Steps[j].Tested
-						combinedReport.Steps[j].Passed += report.Steps[j].Passed
-						combinedReport.Steps[j].Failed += report.Steps[j].Failed
-						combinedReport.Steps[j].Seconds += report.Steps[j].Seconds
-					}
-				}
-			}
-
-			// Save after each batch
-			saveResults(combinedReport)
-			totalPassed := len(allPassed) + len(combinedReport.Passed)
-			fmt.Fprintf(os.Stderr, "  %s✔ Batch %d done — %d passed so far — saved to %s%s\n",
-				colorGreen, batchNum, totalPassed, outputFile, colorReset)
+				colorCyan, i+1, len(batches), len(batch), colorReset)
 		}
+		report := scanner.RunChain(ctx, batch, workers, steps, newScanProgressFactory(len(steps), stepDescriptions), nil)
+		total.Merge(report)
+		total.Rank(steps)
 
-		totalTime := time.Since(scanStart)
+		if len(total.Passed)+len(total.Failed)+len(total.Partial) == 0 {
+			fmt.Fprintln(os.Stderr)
+			return errInterrupted
+		}
+		if err := scanner.SaveScan(total, outputFile, outputIPs); err != nil {
+			return fmt.Errorf("saving the results: %w", err)
+		}
 		if ctx.Err() != nil {
-			fmt.Fprintf(os.Stderr, "\n  %s⚠ Interrupted — partial results saved to %s%s\n", colorYellow, outputFile, colorReset)
+			total.Interrupted = total.Interrupted || i < len(batches)-1
+			break
 		}
-		printSummary(combinedReport, topN, totalTime, domain)
-		totalPassed := len(allPassed) + len(combinedReport.Passed)
-		fmt.Fprintf(os.Stderr, "  %s✔ IP list written to %s (%d IPs)%s\n", colorGreen, outputIPs, totalPassed, colorReset)
-		return nil
+		if len(batches) > 1 {
+			fmt.Fprintf(os.Stderr, "  %s✔ Batch %d done, %d passed so far, saved to %s%s\n",
+				colorGreen, i+1, len(total.Passed), outputFile, colorReset)
+		}
 	}
 
-	// No batching — scan all at once
-	report := scanner.RunChainQuietCtx(ctx, ips, workers, steps, newScanProgressFactory(len(steps), stepDescriptions))
-	totalTime := time.Since(scanStart)
-
-	if ctx.Err() != nil {
-		fmt.Fprintf(os.Stderr, "\n\n  %s⚠ Interrupted — saving partial results to %s%s\n", colorYellow, outputFile, colorReset)
+	printSummary(total, topN, time.Since(scanStart))
+	if len(total.Passed) > 0 {
+		fmt.Fprintf(os.Stderr, "  %s✔ IP list written to %s (%d IPs)%s\n", colorGreen, outputIPs, len(total.Passed), colorReset)
 	}
-
-	printSummary(report, topN, totalTime, domain)
-	saveResults(report)
-
-	totalPassed := len(allPassed) + len(report.Passed)
-	if totalPassed > 0 {
-		fmt.Fprintf(os.Stderr, "  %s✔ IP list written to %s (%d IPs)%s\n", colorGreen, outputIPs, totalPassed, colorReset)
+	if total.Interrupted {
+		fmt.Fprintf(os.Stderr, "  %s⚠ Interrupted. Run the same command with --resume to continue.%s\n", colorYellow, colorReset)
 	}
 	return nil
 }
@@ -399,20 +289,20 @@ func hline(left, fill, right string, width int) string {
 	return left + strings.Repeat(fill, width) + right
 }
 
-func printPreFlight(ipCount int, domain, dnsttBin, slipstreamBin string, steps []scanner.Step) {
+func printPreFlight(ipCount int, domain string, p scanner.Pipeline) {
+	w := os.Stderr
+	for _, n := range p.Notes {
+		fmt.Fprintf(w, "  %s⚠ %s%s\n", colorYellow, n, colorReset)
+	}
 	if !isTTY() {
 		return
 	}
-	w := os.Stderr
 	fmt.Fprintf(w, "  %sPre-flight:%s\n", colorBold, colorReset)
 	fmt.Fprintf(w, "    %s✔%s %d resolvers loaded\n", colorGreen, colorReset, ipCount)
 	fmt.Fprintf(w, "    %s✔%s %d workers\n", colorGreen, colorReset, workers)
-	fmt.Fprintf(w, "    %s✔%s %d scan steps configured\n", colorGreen, colorReset, len(steps))
-	if dnsttBin != "" {
-		fmt.Fprintf(w, "    %s✔%s dnstt-client: %s%s%s\n", colorGreen, colorReset, colorDim, dnsttBin, colorReset)
-	}
-	if slipstreamBin != "" {
-		fmt.Fprintf(w, "    %s✔%s slipstream-client: %s%s%s\n", colorGreen, colorReset, colorDim, slipstreamBin, colorReset)
+	fmt.Fprintf(w, "    %s✔%s %d scan steps configured\n", colorGreen, colorReset, len(p.Steps))
+	for _, bin := range p.Binaries {
+		fmt.Fprintf(w, "    %s✔%s client: %s%s%s\n", colorGreen, colorReset, colorDim, bin, colorReset)
 	}
 	if domain != "" {
 		fmt.Fprintf(w, "    %s✔%s Domain: %s%s%s\n", colorGreen, colorReset, colorCyan, domain, colorReset)
@@ -456,7 +346,7 @@ func printBanner(count int, doh bool, domain string, steps []scanner.Step) {
 	fmt.Fprintf(w, "\n\n")
 }
 
-func printSummary(report scanner.ChainReport, topN int, totalTime time.Duration, domain string) {
+func printSummary(report scanner.ChainReport, topN int, totalTime time.Duration) {
 	w := os.Stderr
 
 	fmt.Fprintf(w, "\n")
@@ -501,27 +391,10 @@ func printSummary(report scanner.ChainReport, topN int, totalTime time.Duration,
 
 	if len(report.Passed) == 0 {
 		fmt.Fprintf(w, "\n  %s\u2718 No resolvers passed all steps%s\n", colorRed, colorReset)
-		// Print diagnostic hints for common failure patterns
 		for _, step := range report.Steps {
 			if step.Passed == 0 && step.Tested > 0 {
-				switch step.Name {
-				case "resolve/tunnel", "doh/resolve/tunnel":
-					fmt.Fprintf(w, "\n  %s\u26a0 Hint: resolve/tunnel had 0%% pass rate.%s\n", colorYellow, colorReset)
-					fmt.Fprintf(w, "  %sPossible causes:%s\n", colorDim, colorReset)
-					fmt.Fprintf(w, "  %s  1. NS delegation not set up: nslookup -type=NS <your-domain> 8.8.8.8%s\n", colorDim, colorReset)
-					fmt.Fprintf(w, "  %s     You need NS + glue A records pointing to your server.%s\n", colorDim, colorReset)
-					fmt.Fprintf(w, "  %s  2. Server returns NXDOMAIN: delegation works but dnstt-server/dnstm is misconfigured.%s\n", colorDim, colorReset)
-					fmt.Fprintf(w, "  %s     Check: cat /etc/dnstm/config.json  |  journalctl -u dnstm-dnsrouter -n 20%s\n", colorDim, colorReset)
-					fmt.Fprintf(w, "  %sSee: https://github.com/SamNet-dev/findns/blob/main/GUIDE.md#-تنظیم-دامنه-تانل-مهم--قبل-از-اسکن-بخوانید%s\n", colorDim, colorReset)
-				case "ping":
-					fmt.Fprintf(w, "\n  %s\u26a0 Hint: ping had 0%% pass rate. Try --skip-ping (ICMP may be blocked).%s\n", colorYellow, colorReset)
-				case "e2e/dnstt", "e2e/slipstream", "doh/e2e":
-					fmt.Fprintf(w, "\n  %s\u26a0 Hint: e2e had 0%% pass rate. Make sure your tunnel server is running.%s\n", colorYellow, colorReset)
-					if diag := scanner.E2EDiagnostic(); diag != "" {
-						fmt.Fprintf(w, "  %s  Diagnostic: %s%s\n", colorDim, diag, colorReset)
-					}
-				}
-				break // Only show hint for the first failing step
+				printHint(step.Name)
+				break // the steps after it had nothing to test
 			}
 		}
 		fmt.Fprintf(w, "\n  %sSee full guide: https://github.com/SamNet-dev/findns/blob/main/GUIDE.md%s\n", colorDim, colorReset)
@@ -579,11 +452,6 @@ func printSummary(report scanner.ChainReport, topN int, totalTime time.Duration,
 	// Next steps guidance
 	fmt.Fprintf(w, "\n  %sNext steps:%s\n", colorBold, colorReset)
 	fmt.Fprintf(w, "    %s\u2022%s Results saved to %s%s%s\n", colorDim, colorReset, colorCyan, outputFile, colorReset)
-	if domain != "" && len(report.Passed) > 0 {
-		topIP := report.Passed[0].IP
-		fmt.Fprintf(w, "    %s\u2022%s Test top resolver: %snslookup %s %s%s\n",
-			colorDim, colorReset, colorDim, domain, topIP, colorReset)
-	}
 	// Check if e2e was in pipeline
 	hasE2E := false
 	hasTunnel := false
@@ -599,6 +467,36 @@ func printSummary(report scanner.ChainReport, topN int, totalTime time.Duration,
 		fmt.Fprintf(w, "    %s\u2022%s Run with --pubkey to test full tunnel connectivity (e2e)\n", colorDim, colorReset)
 	}
 	fmt.Fprintln(w)
+}
+
+// printHint explains the usual reasons why no resolver passed a step.
+func printHint(step string) {
+	var lines []string
+	switch step {
+	case "ping":
+		lines = []string{"No resolver answered a ping. ICMP may be blocked: try --skip-ping."}
+	case "resolve/tunnel", "doh/resolve/tunnel":
+		lines = []string{
+			"No resolver could reach your tunnel server. Possible causes:",
+			"  1. The domain is not delegated: it needs an NS record, and an A record for that name server.",
+			"     Check: https://dns.google/resolve?name=<your-domain>&type=TXT",
+			"     Your server's IP in \"Comment\" means that the delegation works.",
+			"  2. The tunnel server is not running, or port 53 on it is closed.",
+			"See: https://github.com/SamNet-dev/findns/blob/main/GUIDE.md#tunnel-domain",
+		}
+	case "e2e/dnstt", "e2e/vaydns", "e2e/slipstream", "doh/e2e", "doh/e2e/vaydns":
+		lines = []string{"No tunnel worked. Check that the server is running and that the domain and the key are correct."}
+	}
+	if diag := scanner.Diagnostic(step); diag != "" {
+		lines = append(lines, "First failure: "+diag)
+	}
+	for i, line := range lines {
+		if i == 0 {
+			fmt.Fprintf(os.Stderr, "\n  %s\u26a0 %s%s\n", colorYellow, line, colorReset)
+		} else {
+			fmt.Fprintf(os.Stderr, "  %s  %s%s\n", colorDim, line, colorReset)
+		}
+	}
 }
 
 func miniProgressBar(pct, width int) string {

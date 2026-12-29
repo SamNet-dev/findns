@@ -1,341 +1,272 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"strings"
 
 	"github.com/SamNet-dev/findns/internal/data"
 	"github.com/SamNet-dev/findns/internal/scanner"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/bubbles/textinput"
 )
 
-type inputOption struct {
-	label string
-	desc  string
-	group string // section header (shown before first item in group)
-}
+type inputID int
 
 const (
-	inputResolvers = iota
+	inputResolvers inputID = iota + 1
 	inputCIDRLight
 	inputCIDRMedium
 	inputCIDRFull
 	inputCombinedLight
 	inputCombinedMedium
-	inputCustomCIDR
-	inputCustom
-	numInputChoices
+	inputCIDR
+	inputDoH
+	inputFile
 )
 
-var inputOptions = []inputOption{
-	{
-		label: "Known resolvers",
-		desc:  "7,854 pre-verified Iranian DNS resolvers",
-		group: "Bundled lists (embedded in binary)",
-	},
-	{
-		label: "CIDR scan — light",
-		desc:  "~19K IPs  (10 random samples per CIDR)",
-		group: "Iranian IP range scan (1,919 CIDR blocks)",
-	},
-	{
-		label: "CIDR scan — medium",
-		desc:  "~96K IPs  (50 random samples per CIDR)",
-	},
-	{
-		label: "CIDR scan — full",
-		desc:  "~10.8M IPs  (entire Iranian IP space — very slow)",
-	},
-	{
-		label: "Combined — light",
-		desc:  "Resolvers + CIDR light  (~27K IPs)",
-		group: "Combined (resolvers + CIDR samples, deduplicated)",
-	},
-	{
-		label: "Combined — medium",
-		desc:  "Resolvers + CIDR medium  (~104K IPs)",
-	},
-	{
-		label: "Custom CIDR",
-		desc:  "Enter a CIDR range to scan (e.g. 5.52.0.0/16)",
-		group: "Custom",
-	},
-	{
-		label: "Custom file",
-		desc:  "Load IPs from a text file or JSON report",
-	},
+type inputOption struct {
+	id    inputID
+	label string
+	desc  string
+	group string // section header, on the first item of a group
+}
+
+var udpInputs = []inputOption{
+	{inputResolvers, "Known resolvers", "7,854 pre-verified Iranian DNS resolvers", "Bundled lists (embedded in binary)"},
+	{inputCIDRLight, "CIDR scan — light", "~19K IPs  (10 random samples per CIDR)", "Iranian IP range scan (1,919 CIDR blocks)"},
+	{inputCIDRMedium, "CIDR scan — medium", "~96K IPs  (50 random samples per CIDR)", ""},
+	{inputCIDRFull, "CIDR scan — full", "~10.8M IPs  (very slow, needs over 1 GB of memory)", ""},
+	{inputCombinedLight, "Combined — light", "Resolvers + CIDR light  (~27K IPs)", "Combined (resolvers + CIDR samples, deduplicated)"},
+	{inputCombinedMedium, "Combined — medium", "Resolvers + CIDR medium  (~104K IPs)", ""},
+	{inputCIDR, "Custom CIDR", "Enter a CIDR range to scan (e.g. 5.52.0.0/16)", "Custom"},
+	{inputFile, "Custom file", "Load IPs from a text file or JSON report", ""},
+}
+
+// The bundled lists hold IP addresses, which are useless in DoH mode.
+var dohInputs = []inputOption{
+	{inputDoH, "Known DoH servers", fmt.Sprintf("%d public DoH servers", len(scanner.WellKnownDoH)), "Built-in list"},
+	{inputFile, "Custom file", "Load https:// URLs from a text file or JSON report", "Custom"},
+}
+
+func (m Model) inputOptions() []inputOption {
+	if m.config.DoH {
+		return dohInputs
+	}
+	return udpInputs
 }
 
 func updateInput(m Model, msg tea.Msg) (Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case inputLoadedMsg:
-		m.loading = false
-		m.typingCIDR = false
-		m.typingPath = false
-		if msg.err != nil {
-			m.err = msg.err
-			return m, nil
+	if msg, ok := msg.(inputLoadedMsg); ok {
+		return inputLoaded(m, msg)
+	}
+	key, isKey := msg.(tea.KeyMsg)
+	if m.loading {
+		return m, nil
+	}
+
+	if m.prompt != 0 {
+		if isKey {
+			switch key.String() {
+			case "enter":
+				value := m.textInput.Value()
+				if strings.TrimSpace(value) == "" {
+					return m, nil
+				}
+				m.err = nil
+				m.loading = true
+				if m.prompt == inputCIDR {
+					return m, loadRanges(value)
+				}
+				return m, loadFile(cleanPath(value), m.config.IncludeFailed)
+			case "esc":
+				m.prompt = 0
+				m.err = nil
+				return m, nil
+			}
 		}
-		if len(msg.ips) == 0 {
-			m.err = fmt.Errorf("no valid IPs found in input")
-			return m, nil
-		}
-		m.ips = msg.ips
-		m.screen = screenConfig
-		m.cursor = 0
+		var cmd tea.Cmd
+		m.textInput, cmd = m.textInput.Update(msg)
+		return m, cmd
+	}
+	if !isKey {
+		return m, nil
+	}
+
+	options := m.inputOptions()
+	switch key.String() {
+	case "up", "k":
+		m.cursor = max(m.cursor-1, 0)
+	case "down", "j":
+		m.cursor = min(m.cursor+1, len(options)-1)
+	case "enter":
 		m.err = nil
-		return m, focusConfigInput(&m)
-
-	case tea.KeyMsg:
-		// Block input while loading
-		if m.loading {
-			return m, nil
+		id := options[m.cursor].id
+		switch id {
+		case inputCIDR:
+			m.prompt = id
+			m.textInput = m.newTextInput("5.52.0.0/16")
+			return m, m.textInput.Cursor.BlinkCmd()
+		case inputFile:
+			m.prompt = id
+			m.textInput = m.newTextInput("path/to/resolvers.txt")
+			return m, m.textInput.Cursor.BlinkCmd()
 		}
-		// If typing custom CIDR
-		if m.typingCIDR {
-			switch msg.String() {
-			case "enter":
-				cidr := m.cidrInput.Value()
-				if cidr == "" {
-					return m, nil
-				}
-				m.typingCIDR = false
-				m.loading = true
-				return m, loadCIDRCustom(cidr)
-			case "esc":
-				m.typingCIDR = false
-				m.err = nil
-				return m, nil
-			}
-			var cmd tea.Cmd
-			m.cidrInput, cmd = m.cidrInput.Update(msg)
-			return m, cmd
+		m.loading = true
+		return m, loadBuiltIn(id)
+	case "backspace", "left", "esc":
+		m.screen = screenWelcome
+		m.cursor = welcomeUDP
+		if m.config.DoH {
+			m.cursor = welcomeDoH
 		}
-		// If typing custom path
-		if m.typingPath {
-			switch msg.String() {
-			case "enter":
-				path := m.pathInput.Value()
-				if path == "" {
-					return m, nil
-				}
-				m.typingPath = false
-				m.loading = true
-				return m, loadInputFile(path)
-			case "esc":
-				m.typingPath = false
-				m.err = nil
-				return m, nil
-			}
-			var cmd tea.Cmd
-			m.pathInput, cmd = m.pathInput.Update(msg)
-			return m, cmd
-		}
-
-		switch msg.String() {
-		case "up", "k":
-			if m.cursor > 0 {
-				m.cursor--
-			}
-		case "down", "j":
-			if m.cursor < numInputChoices-1 {
-				m.cursor++
-			}
-		case "enter":
-			if m.cursor == inputCustomCIDR {
-				m.typingCIDR = true
-				m.cidrInput = textinput.New()
-				m.cidrInput.Placeholder = "5.52.0.0/16"
-				m.cidrInput.Focus()
-				return m, m.cidrInput.Cursor.BlinkCmd()
-			}
-			if m.cursor == inputCustom {
-				m.typingPath = true
-				m.pathInput = textinput.New()
-				m.pathInput.Placeholder = "path/to/resolvers.txt"
-				m.pathInput.Focus()
-				return m, m.pathInput.Cursor.BlinkCmd()
-			}
-			m.loading = true
-			return m, selectInput(m.cursor)
-		case "backspace", "left":
-			m.screen = screenWelcome
-			m.cursor = 0
-			m.err = nil
-		}
+		m.err = nil
 	}
 	return m, nil
 }
 
-func selectInput(choice int) tea.Cmd {
-	switch choice {
-	case inputResolvers:
-		return loadBundledResolvers
-	case inputCIDRLight:
-		return loadCIDRSampled(10)
-	case inputCIDRMedium:
-		return loadCIDRSampled(50)
-	case inputCIDRFull:
-		return loadCIDRSampled(0) // 0 = all IPs
-	case inputCombinedLight:
-		return loadCombined(10)
-	case inputCombinedMedium:
-		return loadCombined(50)
-	case inputCustom:
-		return nil // handled inline (typing path)
+func inputLoaded(m Model, msg inputLoadedMsg) (Model, tea.Cmd) {
+	m.loading = false
+	if msg.err != nil {
+		m.err = msg.err // a typed path stays on screen, so it can be corrected
+		return m, nil
 	}
-	return nil
+	in := msg.input
+	in.Only(m.config.DoH)
+	if len(in.Entries) == 0 {
+		m.err = errors.New(strings.Join(append([]string{"no usable resolvers in this input"}, in.Notes...), "\n"))
+		return m, nil
+	}
+	m.ips, m.notes, m.inputPath = in.Entries, in.Notes, msg.path
+	m.prompt = 0
+	m.err = nil
+	return m, m.openConfig()
 }
 
 func viewInput(m Model) string {
-	var b strings.Builder
-
-	b.WriteString("\n")
-	b.WriteString(titleStyle.Render("  Select Input"))
-	b.WriteString("\n\n")
-
-	if m.loading {
-		b.WriteString(dimStyle.Render("  Loading resolvers..."))
-		b.WriteString("\n")
-		return b.String()
-	}
-
-	if m.err != nil {
-		b.WriteString(redStyle.Render(fmt.Sprintf("  Error: %v", m.err)))
-		b.WriteString("\n\n")
-	}
-
-	if m.typingCIDR {
-		b.WriteString(dimStyle.Render("  Enter CIDR range:"))
-		b.WriteString("\n\n")
-		b.WriteString("  " + m.cidrInput.View())
-		b.WriteString("\n\n")
-		b.WriteString(dimStyle.Render("  enter confirm  esc cancel"))
-		b.WriteString("\n")
-		return b.String()
-	}
-
-	if m.typingPath {
-		b.WriteString(dimStyle.Render("  Enter file path:"))
-		b.WriteString("\n\n")
-		b.WriteString("  " + m.pathInput.View())
-		b.WriteString("\n\n")
-		b.WriteString(dimStyle.Render("  enter confirm  esc cancel"))
-		b.WriteString("\n")
-		return b.String()
-	}
-
 	mode := "UDP"
 	if m.config.DoH {
 		mode = "DoH"
 	}
-	b.WriteString(dimStyle.Render(fmt.Sprintf("  Mode: %s", mode)))
-	b.WriteString("\n\n")
+	top := []string{"", titleStyle.Render("  Select Input") + "  " + dimStyle.Render("Mode: "+mode), ""}
 
-	lastGroup := ""
-	for i, opt := range inputOptions {
-		// Section header
-		if opt.group != "" && opt.group != lastGroup {
-			if lastGroup != "" {
-				b.WriteString("\n")
-			}
-			b.WriteString(dimStyle.Render(fmt.Sprintf("  — %s", opt.group)))
-			b.WriteString("\n")
-			lastGroup = opt.group
+	if m.loading {
+		return m.page(top, []string{dimStyle.Render("  Loading resolvers...")}, 0, []string{"", dimStyle.Render("  ctrl+c quit")})
+	}
+	if m.prompt != 0 {
+		title := "  Enter file path:"
+		if m.prompt == inputCIDR {
+			title = "  Enter one or more CIDR ranges:"
 		}
-
-		cursor := "  "
-		labelStyle := normalStyle
-		descStyle := dimStyle
-		if i == m.cursor {
-			cursor = "> "
-			labelStyle = selectedStyle
-			descStyle = normalStyle
-		}
-		b.WriteString(fmt.Sprintf("  %s%-22s  %s\n",
-			cursor,
-			labelStyle.Render(opt.label),
-			descStyle.Render(opt.desc)))
+		body := []string{dimStyle.Render(title), "", "  " + m.textInput.View()}
+		return m.page(top, body, 2, append(m.problems(), "", dimStyle.Render("  enter confirm  esc cancel  ctrl+c quit")))
 	}
 
-	b.WriteString("\n")
-	b.WriteString(dimStyle.Render("  ↑/↓ navigate  enter select  ← back  q quit"))
-	b.WriteString("\n")
-
-	return b.String()
+	var body []string
+	focus := 0
+	for i, opt := range m.inputOptions() {
+		if opt.group != "" {
+			if i > 0 {
+				body = append(body, "")
+			}
+			body = append(body, dimStyle.Render("  — "+opt.group))
+		}
+		label := fmt.Sprintf("%-22s  ", opt.label)
+		if i == m.cursor {
+			focus = len(body)
+			body = append(body, "  > "+selectedStyle.Render(label)+normalStyle.Render(opt.desc))
+		} else {
+			body = append(body, "    "+normalStyle.Render(label)+dimStyle.Render(opt.desc))
+		}
+	}
+	return m.page(top, body, focus, append(m.problems(),
+		"", dimStyle.Render("  ↑/↓ navigate  enter select  esc back  q quit")))
 }
 
 // Commands
 
-func loadBundledResolvers() tea.Msg {
-	ips, err := data.IRResolvers()
-	return inputLoadedMsg{ips: ips, err: err}
-}
-
-func loadCIDRSampled(samplePer int) tea.Cmd {
+func loadFile(path string, includeFailed bool) tea.Cmd {
 	return func() tea.Msg {
-		cidrs, err := data.IRCIDRs()
-		if err != nil {
-			return inputLoadedMsg{err: err}
-		}
-		ips, err := data.ExpandCIDRsSampled(cidrs, samplePer)
-		return inputLoadedMsg{ips: ips, err: err}
+		in, err := scanner.LoadInput(path, includeFailed)
+		return inputLoadedMsg{input: in, path: path, err: err}
 	}
 }
 
-func loadCombined(samplePer int) tea.Cmd {
+func loadBuiltIn(id inputID) tea.Cmd {
 	return func() tea.Msg {
-		resolvers, err := data.IRResolvers()
-		if err != nil {
-			return inputLoadedMsg{err: err}
+		entries, err := builtIn(id)
+		return inputLoadedMsg{input: scanner.Input{Entries: entries}, err: err}
+	}
+}
+
+func builtIn(id inputID) ([]string, error) {
+	var resolvers []string
+	switch id {
+	case inputDoH:
+		return append([]string{}, scanner.WellKnownDoH...), nil
+	case inputResolvers, inputCombinedLight, inputCombinedMedium:
+		ips, err := data.IRResolvers()
+		if err != nil || id == inputResolvers {
+			return ips, err
 		}
-		cidrs, err := data.IRCIDRs()
-		if err != nil {
-			return inputLoadedMsg{err: err}
-		}
-		cidrIPs, err := data.ExpandCIDRsSampled(cidrs, samplePer)
-		if err != nil {
-			return inputLoadedMsg{err: err}
-		}
-		// Deduplicate
-		seen := make(map[string]struct{}, len(resolvers))
-		for _, ip := range resolvers {
+		resolvers = ips
+	}
+
+	samples := 0 // all
+	switch id {
+	case inputCIDRLight, inputCombinedLight:
+		samples = 10
+	case inputCIDRMedium, inputCombinedMedium:
+		samples = 50
+	}
+	cidrs, err := data.IRCIDRs()
+	if err != nil {
+		return nil, err
+	}
+	ips, err := data.ExpandCIDRsSampled(cidrs, samples)
+	if err != nil || resolvers == nil {
+		return ips, err
+	}
+	return dedupe(append(resolvers, ips...)), nil
+}
+
+func dedupe(ips []string) []string {
+	seen := make(map[string]struct{}, len(ips))
+	out := ips[:0]
+	for _, ip := range ips {
+		if _, ok := seen[ip]; !ok {
 			seen[ip] = struct{}{}
+			out = append(out, ip)
 		}
-		combined := append([]string{}, resolvers...)
-		for _, ip := range cidrIPs {
-			if _, ok := seen[ip]; !ok {
-				combined = append(combined, ip)
-				seen[ip] = struct{}{}
+	}
+	return out
+}
+
+const maxCustomIPs = 1_000_000
+
+// loadRanges expands typed CIDR ranges. A plain IP counts as a range of one.
+func loadRanges(text string) tea.Cmd {
+	return func() tea.Msg {
+		fields := strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune(" \t,;", r) })
+		for i, f := range fields {
+			ip := net.ParseIP(f)
+			if !strings.Contains(f, "/") && ip != nil {
+				fields[i] = f + "/32"
+			} else if ip, _, _ = net.ParseCIDR(f); ip == nil {
+				return inputLoadedMsg{err: fmt.Errorf("%q is not a CIDR range; it should look like 5.52.0.0/16", f)}
+			}
+			if ip.To4() == nil {
+				return inputLoadedMsg{err: fmt.Errorf("%s is IPv6; only IPv4 ranges can be scanned", f)}
 			}
 		}
-		return inputLoadedMsg{ips: combined}
-	}
-}
-
-func loadCIDRCustom(cidr string) tea.Cmd {
-	return func() tea.Msg {
-		cidrs := []string{cidr}
-		totalUsable, err := data.TotalUsableIPs(cidrs)
+		total, err := data.TotalUsableIPs(fields)
+		if err == nil && total > maxCustomIPs {
+			err = fmt.Errorf("that is %d IPs (at most %d); use a smaller range or a bundled CIDR scan", total, maxCustomIPs)
+		}
 		if err != nil {
-			return inputLoadedMsg{err: fmt.Errorf("invalid CIDR %q: %w", cidr, err)}
+			return inputLoadedMsg{err: err}
 		}
-		const maxCIDRExpand = 1_000_000
-		if totalUsable > maxCIDRExpand {
-			return inputLoadedMsg{err: fmt.Errorf("CIDR %s has %d IPs (max %d) — use CIDR scan options for large ranges", cidr, totalUsable, maxCIDRExpand)}
-		}
-		ips, err := data.ExpandCIDRsSampled(cidrs, 0) // 0 = all IPs
-		if err != nil {
-			return inputLoadedMsg{err: fmt.Errorf("invalid CIDR %q: %w", cidr, err)}
-		}
-		return inputLoadedMsg{ips: ips}
-	}
-}
-
-func loadInputFile(path string) tea.Cmd {
-	return func() tea.Msg {
-		ips, err := scanner.LoadInput(path, false)
-		return inputLoadedMsg{ips: ips, err: err}
+		ips, err := data.ExpandCIDRsSampled(fields, 0)
+		return inputLoadedMsg{input: scanner.Input{Entries: dedupe(ips)}, err: err}
 	}
 }

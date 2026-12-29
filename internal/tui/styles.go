@@ -2,13 +2,12 @@ package tui
 
 import "github.com/charmbracelet/lipgloss"
 
+const labelWidth = 18
+
 var (
 	titleStyle = lipgloss.NewStyle().
 			Bold(true).
 			Foreground(lipgloss.Color("14")) // cyan
-
-	subtitleStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("8")) // dim
 
 	selectedStyle = lipgloss.NewStyle().
 			Bold(true).
@@ -30,7 +29,7 @@ var (
 			Foreground(lipgloss.Color("11"))
 
 	labelStyle = lipgloss.NewStyle().
-			Width(18).
+			Width(labelWidth).
 			Foreground(lipgloss.Color("7"))
 
 	buttonStyle = lipgloss.NewStyle().

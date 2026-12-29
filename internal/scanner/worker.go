@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -15,55 +16,77 @@ type Result struct {
 	Metrics Metrics
 }
 
-type CheckFunc func(ip string, timeout time.Duration) (bool, Metrics)
+// CheckFunc tests one resolver. It must return soon after ctx is cancelled.
+type CheckFunc func(ctx context.Context, target string, timeout time.Duration) (bool, Metrics)
 
 type ProgressFunc func(done, total, passed, failed int)
 
-func RunPool(ips []string, workers int, timeout time.Duration, check CheckFunc, onProgress ProgressFunc) []Result {
-	return RunPoolCtx(context.Background(), ips, workers, timeout, check, onProgress)
-}
+// cancelGrace is how long RunPool waits for running checks after a cancel, so
+// that they can stop their child processes.
+const cancelGrace = 5 * time.Second
 
-func RunPoolCtx(ctx context.Context, ips []string, workers int, timeout time.Duration, check CheckFunc, onProgress ProgressFunc) []Result {
-	jobs := make(chan string)
-	bufSize := workers * 4
-	if bufSize > len(ips) {
-		bufSize = len(ips)
+// RunPool checks every IP with the given number of workers. If ctx is cancelled
+// it returns only the IPs that got a real verdict: a check that was cut short
+// says nothing about its resolver, so it is left out rather than failed.
+func RunPool(ctx context.Context, ips []string, workers int, timeout time.Duration, check CheckFunc, onProgress ProgressFunc) []Result {
+	if len(ips) == 0 {
+		return nil
 	}
-	results := make(chan Result, bufSize)
+	workers = min(max(workers, 1), len(ips))
 
-	for i := 0; i < workers; i++ {
+	jobs := make(chan string)
+	results := make(chan Result, workers)
+	returned := make(chan struct{})
+	defer close(returned)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			for ip := range jobs {
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							results <- Result{IP: ip, OK: false}
-						}
-					}()
-					ok, m := check(ip, timeout)
-					results <- Result{IP: ip, OK: ok, Metrics: m}
-				}()
+				r := runCheck(ctx, ip, timeout, check)
+				if !r.OK && ctx.Err() != nil {
+					continue
+				}
+				select {
+				case results <- r:
+				case <-returned:
+					return
+				}
 			}
 		}()
 	}
 
 	go func() {
+		defer close(jobs)
 		for _, ip := range ips {
+			if ctx.Err() != nil {
+				return
+			}
 			select {
 			case jobs <- ip:
 			case <-ctx.Done():
-				close(jobs)
 				return
 			}
 		}
-		close(jobs)
+	}()
+
+	go func() {
+		wg.Wait()
+		close(results)
 	}()
 
 	var pass, fail int
 	out := make([]Result, 0, len(ips))
-	for i := 0; i < len(ips); i++ {
+	cancelled := ctx.Done()
+	var grace <-chan time.Time
+	for {
 		select {
-		case r := <-results:
+		case r, ok := <-results:
+			if !ok {
+				return out
+			}
 			out = append(out, r)
 			if r.OK {
 				pass++
@@ -71,29 +94,59 @@ func RunPoolCtx(ctx context.Context, ips []string, workers int, timeout time.Dur
 				fail++
 			}
 			if onProgress != nil {
-				onProgress(i+1, len(ips), pass, fail)
+				onProgress(len(out), len(ips), pass, fail)
 			}
-		case <-ctx.Done():
+		case <-cancelled:
+			cancelled = nil
+			grace = time.After(cancelGrace)
+		case <-grace:
 			return out
 		}
 	}
-	return out
+}
+
+func runCheck(ctx context.Context, ip string, timeout time.Duration, check CheckFunc) (r Result) {
+	defer func() {
+		if recover() != nil {
+			r = Result{IP: ip}
+		}
+	}()
+	ok, m := check(ctx, ip, timeout)
+	return Result{IP: ip, OK: ok, Metrics: m}
 }
 
 func roundMs(v float64) float64 {
 	return math.Round(v*1000) / 1000
 }
 
+func millis(d time.Duration) float64 {
+	return float64(d.Microseconds()) / 1000
+}
+
+func average(values []float64) float64 {
+	var sum float64
+	for _, v := range values {
+		sum += v
+	}
+	return sum / float64(len(values))
+}
+
+// metricLess orders two resolvers by one metric, best first. A missing metric
+// sorts last. Every metric is "lower is better" except edns_max.
+func metricLess(a, b Metrics, key string) bool {
+	va, oka := a[key]
+	vb, okb := b[key]
+	if !oka || !okb {
+		return oka && !okb
+	}
+	if key == "edns_max" {
+		return va > vb
+	}
+	return va < vb
+}
+
 func SortByMetric(results []Result, key string) {
 	sort.SliceStable(results, func(i, j int) bool {
-		vi, oki := results[i].Metrics[key]
-		vj, okj := results[j].Metrics[key]
-		if !oki {
-			vi = math.MaxFloat64
-		}
-		if !okj {
-			vj = math.MaxFloat64
-		}
-		return vi < vj
+		return metricLess(results[i].Metrics, results[j].Metrics, key)
 	})
 }

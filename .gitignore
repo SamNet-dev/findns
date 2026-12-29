@@ -2,3 +2,6 @@
 *.exe~
 results.json
 results.js
+
+dist/
+/findns

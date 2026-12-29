@@ -1,8 +1,9 @@
 package tui
 
 import (
-	"context"
+	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/SamNet-dev/findns/internal/scanner"
@@ -20,147 +21,81 @@ const (
 	screenResults
 )
 
-type ScanConfig struct {
-	Domain       string
-	Pubkey       string
-	Cert         string
-	Workers      int
-	Timeout      int
-	Count        int
-	E2ETimeout   int
-	EDNSSize     int
-	QuerySize    int
-	SkipPing     bool
-	SkipNXDomain bool
-	EDNS         bool
-	E2E          bool
-	DoH          bool
-	OutputFile   string
-}
-
 type Model struct {
 	screen screen
 	cursor int
 	width  int
 	height int
 	err    error
+	notes  []string // about the input or the scan, e.g. skipped lines
+
+	start  Config // as given on the command line
+	config Config // toggles and mode; the text fields are in configInputs
 
 	// Welcome screen
 	typingCLI bool
 	cliInput  textinput.Model
 
 	// Input screen
-	ips         []string
-	loading     bool
-	typingPath  bool
-	pathInput   textinput.Model
-	typingCIDR  bool
-	cidrInput   textinput.Model
+	ips       []string
+	inputPath string // the file that ips came from, if any
+	loading   bool
+	prompt    inputID // inputCIDR or inputFile while the user types one
+	textInput textinput.Model
 
 	// Config screen
-	config       ScanConfig
 	configInputs []textinput.Model
+	binaries     []string // status lines of the tunnel clients
 
 	// Running screen
 	steps      []stepProgress
+	scan       *scanHandle
 	scanStart  time.Time
-	scanCancel context.CancelFunc
 	cancelling bool
-	progressCh chan progressMsg
-	doneCh     chan scanDoneMsg
+	quitting   bool
 
 	// Results screen
-	report    scanner.ChainReport
-	totalTime time.Duration
-	scroll    int
+	report  scanner.ChainReport
+	elapsed time.Duration
+	saved   bool
+	output  string // the JSON file of this scan
+	scroll  int
 }
 
-func NewModel() Model {
-	return NewModelWithConfig(ScanConfig{})
-}
-
-// NewModelWithConfig creates a Model pre-populated with the given config.
-// Zero-value fields fall back to defaults.
-func NewModelWithConfig(cfg ScanConfig) Model {
-	// Apply defaults for zero-value fields
-	if cfg.Workers <= 0 {
-		cfg.Workers = 50
+func NewModel(cfg Config) Model {
+	cfg.normalize()
+	m := Model{start: cfg}
+	m.setConfig(cfg)
+	if cfg.DoH {
+		m.cursor = welcomeDoH
 	}
-	if cfg.Timeout <= 0 {
-		cfg.Timeout = 3
+	if cfg.InputFile != "" {
+		m.screen = screenInput
+		m.cursor = 0
+		m.loading = true
 	}
-	if cfg.Count <= 0 {
-		cfg.Count = 3
-	}
-	if cfg.E2ETimeout <= 0 {
-		cfg.E2ETimeout = 15
-	}
-	if cfg.EDNSSize <= 0 {
-		cfg.EDNSSize = 1232
-	}
-
-	inputs := initConfigInputs()
-
-	// Pre-populate text inputs from config
-	if cfg.Domain != "" {
-		inputs[txtDomain].SetValue(cfg.Domain)
-	}
-	if cfg.Pubkey != "" {
-		inputs[txtPubkey].SetValue(cfg.Pubkey)
-	}
-	if cfg.Cert != "" {
-		inputs[txtCert].SetValue(cfg.Cert)
-	}
-	if cfg.OutputFile != "" {
-		inputs[txtOutput].SetValue(cfg.OutputFile)
-	}
-	inputs[txtWorkers].SetValue(fmt.Sprintf("%d", cfg.Workers))
-	inputs[txtTimeout].SetValue(fmt.Sprintf("%d", cfg.Timeout))
-	inputs[txtCount].SetValue(fmt.Sprintf("%d", cfg.Count))
-	inputs[txtEDNSSize].SetValue(fmt.Sprintf("%d", cfg.EDNSSize))
-	inputs[txtQuerySize].SetValue(fmt.Sprintf("%d", cfg.QuerySize))
-	inputs[txtE2ETimeout].SetValue(fmt.Sprintf("%d", cfg.E2ETimeout))
-
-	return Model{
-		screen:       screenWelcome,
-		config:       cfg,
-		configInputs: inputs,
-	}
+	return m
 }
 
 func (m Model) Init() tea.Cmd {
+	if m.loading {
+		return loadFile(m.config.InputFile, m.config.IncludeFailed)
+	}
 	return nil
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
+		m.width, m.height = msg.Width, msg.Height
+		m.resizeInputs()
+		m.scroll = min(m.scroll, m.maxScroll())
 		return m, nil
 	case tea.KeyMsg:
-		if msg.String() == "ctrl+c" {
-			if m.screen == screenRunning {
-				return updateRunning(m, msg)
-			}
-			return m, tea.Quit
-		}
-		// Only intercept 'q' on screens where no text input is active
-		if msg.String() == "q" {
-			switch m.screen {
-			case screenWelcome:
-				if !m.typingCLI {
-					return m, tea.Quit
-				}
-			case screenResults:
+		if m.screen != screenRunning {
+			key := msg.String()
+			if key == "ctrl+c" || key == "q" && !m.typing() {
 				return m, tea.Quit
-			case screenRunning:
-				return updateRunning(m, msg)
-			case screenInput:
-				if !m.typingPath && !m.typingCIDR {
-					return m, tea.Quit
-				}
-			// Config screen: let 'q' pass to text inputs
 			}
 		}
 	}
@@ -177,8 +112,36 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case screenResults:
 		return updateResults(m, msg)
 	}
-
 	return m, nil
+}
+
+// typing reports whether letters go to a text field.
+func (m Model) typing() bool {
+	return m.typingCLI || m.prompt != 0 || m.screen == screenConfig
+}
+
+func (m *Model) resizeInputs() {
+	if m.width <= 0 {
+		return
+	}
+	field := max(m.width-labelWidth-10, 10)
+	for i := range m.configInputs {
+		m.configInputs[i].Width = field
+	}
+	m.cliInput.Width = max(m.width-8, 10)
+	m.textInput.Width = max(m.width-8, 10)
+}
+
+func (m *Model) newTextInput(placeholder string) textinput.Model {
+	in := textinput.New()
+	in.Placeholder = placeholder
+	in.CharLimit = 4096
+	in.Width = max(m.width-8, 10)
+	if m.width <= 0 {
+		in.Width = 70
+	}
+	in.Focus()
+	return in
 }
 
 func (m Model) View() string {
@@ -194,19 +157,30 @@ func (m Model) View() string {
 	case screenResults:
 		return viewResults(m)
 	}
-
 	return ""
 }
 
-func Run() error {
-	return RunWithConfig(ScanConfig{})
-}
+// Run starts the TUI.
+func Run(cfg Config) error {
+	if err := cfg.checkNumbers(); err != nil {
+		return err
+	}
+	final, err := tea.NewProgram(NewModel(cfg), tea.WithAltScreen()).Run()
 
-// RunWithConfig launches the TUI with pre-populated configuration from CLI flags.
-func RunWithConfig(cfg ScanConfig) error {
-	p := tea.NewProgram(NewModelWithConfig(cfg), tea.WithAltScreen())
-	_, err := p.Run()
-	if err != nil {
+	// A signal, a crash or a second ctrl+c can end the program during a scan.
+	// Stop the tunnel clients in any case: they would keep running without us.
+	if m, ok := final.(Model); ok && m.scan != nil {
+		m.scan.cancel()
+		select {
+		case <-m.scan.finished:
+			if m.screen == screenRunning || m.quitting {
+				m.scan.printOutcome()
+			}
+		case <-time.After(7 * time.Second):
+			fmt.Fprintln(os.Stderr, "findns: the scan did not stop in time; results were not saved")
+		}
+	}
+	if err != nil && !errors.Is(err, tea.ErrInterrupted) {
 		return fmt.Errorf("TUI error: %w", err)
 	}
 	return nil
