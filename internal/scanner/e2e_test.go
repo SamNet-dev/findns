@@ -64,7 +64,7 @@ func fakeClient(mode string) {
 		}
 	}
 	if mode == "holdport" {
-		time.AfterFunc(2*time.Second, func() { os.Exit(0) })
+		time.AfterFunc(500*time.Millisecond, func() { os.Exit(0) })
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -198,6 +198,7 @@ func TestLostPort(t *testing.T) {
 	// The first run of this client loses its port, the second one does not.
 	marker := filepath.Join(t.TempDir(), "ran")
 	t.Setenv("FAKE_LOSES_PORT", marker)
+	defer time.Sleep(time.Second) // let the process that holds the port end: Windows cannot delete a running program
 	ok, _ := DnsttCheck(fakeBin(t, "socks"), "t.x", "aa", 0)(context.Background(), "127.0.0.9", 10*time.Second)
 	if _, err := os.Stat(marker); !ok || err != nil {
 		t.Errorf("passed: %v, first run: %v", ok, err)
