@@ -4,92 +4,40 @@ on:
   push:
     tags:
       - 'v*'
+  # A manual run builds everything but publishes nothing.
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-            suffix: linux-amd64
-          - goos: linux
-            goarch: arm64
-            suffix: linux-arm64
-          - goos: darwin
-            goarch: amd64
-            suffix: darwin-amd64
-          - goos: darwin
-            goarch: arm64
-            suffix: darwin-arm64
-          - goos: windows
-            goarch: amd64
-            suffix: windows-amd64.exe
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - name: Build
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: '0'
-        run: go build -ldflags="-s -w" -o findns-${{ matrix.suffix }} ./cmd
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: findns-${{ matrix.suffix }}
-          path: findns-${{ matrix.suffix }}
-
-  build-slipstream:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Install build deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake pkg-config libssl-dev git
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Clone slipstream-rust
-        run: git clone --recursive https://github.com/Mygod/slipstream-rust.git /tmp/slipstream-rust
-
-      - name: Build slipstream-client
-        working-directory: /tmp/slipstream-rust
-        env:
-          PICOQUIC_AUTO_BUILD: '1'
-        run: cargo build -p slipstream-client --release
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: slipstream-client-linux-amd64
-          path: /tmp/slipstream-rust/target/release/slipstream-client
+  test:
+    uses: ./.github/workflows/test.yml
 
   release:
-    needs: [build, build-slipstream]
+    needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          path: artifacts
-          merge-multiple: true
+          go-version: stable
 
-      - name: Rename slipstream binary
-        run: |
-          mv artifacts/slipstream-client artifacts/slipstream-client-linux-amd64 2>/dev/null || true
+      - name: Build
+        run: ci/build.sh "$GITHUB_REF_NAME"
 
-      - name: Create release
-        uses: softprops/action-gh-release@v2
+      - name: Check the Linux build
+        run: ./dist/findns-linux-amd64 --version
+
+      - uses: actions/upload-artifact@v4
         with:
-          files: artifacts/*
-          generate_release_notes: true
+          name: dist
+          path: dist
+
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes

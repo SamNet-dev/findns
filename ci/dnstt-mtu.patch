@@ -1,0 +1,63 @@
+--- a/dnstt-client/main.go
++++ b/dnstt-client/main.go
+@@ -162,7 +162,7 @@
+ 	return err
+ }
+ 
+-func run(pubkey []byte, domain dns.Name, localAddr *net.TCPAddr, remoteAddr net.Addr, pconn net.PacketConn) error {
++func run(pubkey []byte, domain dns.Name, localAddr *net.TCPAddr, remoteAddr net.Addr, pconn net.PacketConn, mtuCap int) error {
+ 	defer pconn.Close()
+ 
+ 	ln, err := net.ListenTCP("tcp", localAddr)
+@@ -172,8 +172,11 @@
+ 	defer ln.Close()
+ 
+ 	mtu := dnsNameCapacity(domain) - 8 - 1 - numPadding - 1 // clientid + padding length prefix + padding + data length prefix
+-	if mtu < 80 {
+-		return fmt.Errorf("domain %s leaves only %d bytes for payload", domain, mtu)
++	if mtuCap > 0 && mtuCap < mtu {
++		mtu = mtuCap
++	}
++	if mtu < 30 {
++		return fmt.Errorf("domain %s leaves only %d bytes for payload (minimum 30)", domain, mtu)
+ 	}
+ 	log.Printf("effective MTU %d", mtu)
+ 
+@@ -244,6 +247,7 @@
+ 	var pubkeyString string
+ 	var udpAddr string
+ 	var utlsDistribution string
++	var userMTU int
+ 
+ 	flag.Usage = func() {
+ 		fmt.Fprintf(flag.CommandLine.Output(), `Usage:
+@@ -285,6 +289,7 @@
+ 	flag.StringVar(&utlsDistribution, "utls",
+ 		"4*random,3*Firefox_120,1*Firefox_105,3*Chrome_120,1*Chrome_102,1*iOS_14,1*iOS_13",
+ 		"choose TLS fingerprint from weighted distribution")
++	flag.IntVar(&userMTU, "mtu", 0, "cap upstream DNS query payload size in bytes (0 = use maximum)")
+ 	flag.Parse()
+ 
+ 	log.SetFlags(log.LstdFlags | log.LUTC)
+@@ -408,7 +413,7 @@
+ 	}
+ 
+ 	pconn = NewDNSPacketConn(pconn, remoteAddr, domain)
+-	err = run(pubkey, domain, localAddr, remoteAddr, pconn)
++	err = run(pubkey, domain, localAddr, remoteAddr, pconn, userMTU)
+ 	if err != nil {
+ 		log.Fatal(err)
+ 	}
+--- a/dnstt-client/dns.go
++++ b/dnstt-client/dns.go
+@@ -187,6 +187,10 @@
+ 		var buf [4096]byte
+ 		n, addr, err := transport.ReadFrom(buf[:])
+ 		if err != nil {
++			if err, ok := err.(net.Error); ok && err.Temporary() {
++				log.Printf("ReadFrom temporary error: %v", err)
++				continue
++			}
+ 			return err
+ 		}
+ 
