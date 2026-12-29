@@ -722,6 +722,8 @@ curl -s "https://dns.google/resolve?name=test.t.example.com&type=TXT"
 اگر `"Status":2` (SERVFAIL) بود و نام سرور شما در Comment آمده:
 - ❌ delegation درست است ولی سرور جواب نمی‌دهد — سرور خاموش است یا پورت 53 بسته است (فایروال)
 
+> **سرور Slipstream:** در آدرس بالا به جای `type=TXT` از `type=A` استفاده کنید. slipstream-server به کوئری TXT معمولی جواب درست نمی‌دهد، ولی برای `type=A` سرور سالم `"Status":3` برمی‌گرداند.
+
 اگر Comment نوشته `"Response from [IP دیگر]"` یا اصلاً Comment نداشت:
 - ❌ Cloudflare دامنه را سرو نمی‌کند — Nameserver registrar را چک کنید
 

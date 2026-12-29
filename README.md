@@ -146,11 +146,10 @@ Use `.\findns.exe` instead of `findns` in all commands:
 .\findns.exe scan -i resolvers.txt -o results.json --domain t.example.com
 
 # With e2e test
-.\findns.exe scan -i resolvers.txt -o results.json ^
-  --domain t.example.com --pubkey <hex-pubkey>
+.\findns.exe scan -i resolvers.txt -o results.json --domain t.example.com --pubkey <hex-pubkey>
 ```
 
-> **Tip:** In PowerShell, use backtick `` ` `` for line continuation instead of `^`.
+> **Tip:** To split a long command over lines, end a line with a backtick `` ` `` in PowerShell or with `^` in cmd.
 
 ### Prerequisites
 
@@ -276,7 +275,7 @@ A guided terminal interface for the full scan workflow. No flags or files needed
 4. **Live progress** — Watch each scan step with progress bars, pass/fail counts, and elapsed time
 5. **Results** — Scrollable ranked table with all metrics
 
-**Keyboard:** `↑/↓` navigate, `Tab` next field, `Space` toggle, `Enter` confirm, `Esc` back, `q` cancel/quit, `Ctrl+C` stop and save (press it twice to quit at once). `findns tui` accepts the flags of `findns scan` as start values.
+**Keyboard:** `↑/↓` navigate, `Tab` next field, `Space` toggle, `Enter` confirm, `Esc` back, `q` cancel/quit, `Ctrl+C` stop and save (press it twice to quit at once). `findns tui` accepts most flags of `findns scan` as start values, see `findns tui --help`.
 
 ---
 
@@ -850,13 +849,12 @@ go build -o findns.exe ./cmd
 .\findns.exe scan -i resolvers.txt -o results.json --domain t.example.com
 
 # با تست e2e
-.\findns.exe scan -i resolvers.txt -o results.json ^
-  --domain t.example.com --pubkey <hex-pubkey>
+.\findns.exe scan -i resolvers.txt -o results.json --domain t.example.com --pubkey <hex-pubkey>
 ```
 
 <div dir="rtl">
 
-> **نکته:** در PowerShell از بک‌تیک `` ` `` برای ادامه خط استفاده کنید (به جای `^`).
+> **نکته:** برای شکستن دستور طولانی، آخر خط در PowerShell بک‌تیک `` ` `` و در cmd علامت `^` بگذارید.
 
 ### پیش‌نیازها
 
@@ -1009,7 +1007,7 @@ findns tui
 4. **پیشرفت زنده** — نوار پیشرفت هر مرحله با تعداد موفق/ناموفق
 5. **نتایج** — جدول رتبه‌بندی با اسکرول و تمام متریک‌ها
 
-**کلیدها:** `↑/↓` حرکت، `Tab` فیلد بعدی، `Space` تغییر وضعیت، `Enter` تأیید، `Esc` برگشت، `q` لغو/خروج، `Ctrl+C` توقف و ذخیره (دو بار = خروج فوری). دستور `findns tui` فلگ‌های `findns scan` را به عنوان مقدار اولیه قبول می‌کند.
+**کلیدها:** `↑/↓` حرکت، `Tab` فیلد بعدی، `Space` تغییر وضعیت، `Enter` تأیید، `Esc` برگشت، `q` لغو/خروج، `Ctrl+C` توقف و ذخیره (دو بار = خروج فوری). دستور `findns tui` بیشتر فلگ‌های `findns scan` را به عنوان مقدار اولیه قبول می‌کند (`findns tui --help`).
 
 ---
 
